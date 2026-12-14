@@ -4,6 +4,8 @@ A FITS image viewer for radio astronomy, in the spirit of ds9: images and cubes,
 fluxes and statistics, contours, polarization vectors, spectra and profiles, HiPS surveys, RGB composites and
 publication figures.
 
+This FITS viewer is made using Claude under specific instructions of a wannabe radio astronomer.
+
 ## Build
 
 Brewer needs GTK 4.10 or newer, CFITSIO, WCSLIB, libcurl and pkg-config.
