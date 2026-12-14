@@ -35,7 +35,7 @@ static double regdlg_unit_px(const FITSImage *im, int unit) {
     }
 }
 
-static void fmt_hms(double deg, bool hours, char *buf, size_t n) {
+void fmt_hms(double deg, bool hours, char *buf, size_t n) {
     double v = hours ? deg / 15.0 : fabs(deg);
     if (hours) { v = fmod(v, 24.0); if (v < 0) v += 24.0; }
     int a = (int)floor(v);
@@ -51,7 +51,7 @@ static void fmt_hms(double deg, bool hours, char *buf, size_t n) {
 }
 
 /* "10:00:28.6", "10h00m28.6s", "10 00 28.6", "+02d13m17s", "150.1193" (degrees) */
-static bool parse_sky_value(const char *in, bool ra_hours, double *deg) {
+bool parse_sky_value(const char *in, bool ra_hours, double *deg) {
     char buf[96];
     snprintf(buf, sizeof(buf), "%s", in);
     g_strstrip(buf);
@@ -123,7 +123,8 @@ static void regdlg_load(RegDlg *d) {
     regdlg_signature(r, d->sig);
     const FITSImage *im = &f->img;
     char title[120];
-    snprintf(title, sizeof(title), "Region · %s", r->name);
+    char lbl[80];
+    snprintf(title, sizeof(title), "Region · %s", region_label(f, r, lbl, sizeof(lbl)));
     gtk_window_set_title(GTK_WINDOW(d->win), title);
     gtk_editable_set_text(GTK_EDITABLE(d->name_e), r->name);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(d->role_dd), r->role == ROLE_BACKGROUND ? 1 : 0);
@@ -319,12 +320,13 @@ static void on_regdlg_apply(GtkButton *b, gpointer u) {
             return;
         }
     }
+    regions_checkpoint(f);
     /* name and role */
     char nm[64];
     snprintf(nm, sizeof(nm), "%s", gtk_editable_get_text(GTK_EDITABLE(d->name_e)));
     g_strstrip(nm);
-    for (char *p = nm; *p; p++) if (*p == ' ' || *p == '{' || *p == '}' || *p == '#') *p = '_';
-    if (nm[0]) snprintf(r->name, sizeof(r->name), "%s", nm);
+    for (char *p = nm; *p; p++) if (*p == '{') *p = '('; else if (*p == '}') *p = ')';
+    snprintf(r->name, sizeof(r->name), "%s", nm);                 /* empty: the region has no name */
     r->role = gtk_drop_down_get_selected(GTK_DROP_DOWN(d->role_dd)) == 1 ? ROLE_BACKGROUND : ROLE_SOURCE;
     /* geometry */
     double ocx, ocy;

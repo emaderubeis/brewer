@@ -103,6 +103,29 @@ static GtkWidget *build_toolbar(AppState *app) {
                                              G_CALLBACK(on_hips_clicked), app));
     gtk_box_append(GTK_BOX(file_grp), button("RGB…", "Combine frames into an RGB colour image (e.g. X-ray, optical, "
                                              "radio), or open an RGB cube", G_CALLBACK(on_rgb_clicked), app));
+    gtk_box_append(GTK_BOX(file_grp), button("Catalogs…", "Show sources from a catalog file (CSV, VOTable, FITS) or "
+                                             "from VizieR (NVSS, FIRST, LoTSS, RACS, …); click a marker to inspect it",
+                                             G_CALLBACK(on_catalogs_clicked), app));
+    /* Session ▾ : open / save */
+    GtkWidget *sess = gtk_menu_button_new();
+    gtk_menu_button_set_label(GTK_MENU_BUTTON(sess), "Session");
+    gtk_widget_set_tooltip_text(sess, "Save the frames, regions, contours, catalogs and display settings to one "
+                                "file, and reopen exactly the same view later");
+    GtkWidget *pop = gtk_popover_new();
+    GtkWidget *pbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    GtkWidget *so = gtk_button_new_with_label("Open session…");
+    GtkWidget *ss = gtk_button_new_with_label("Save session…");
+    gtk_widget_add_css_class(so, "flat");
+    gtk_widget_add_css_class(ss, "flat");
+    g_signal_connect(so, "clicked", G_CALLBACK(on_session_open_clicked), app);
+    g_signal_connect(ss, "clicked", G_CALLBACK(on_session_save_clicked), app);
+    g_signal_connect_swapped(so, "clicked", G_CALLBACK(gtk_popover_popdown), pop);
+    g_signal_connect_swapped(ss, "clicked", G_CALLBACK(gtk_popover_popdown), pop);
+    gtk_box_append(GTK_BOX(pbox), so);
+    gtk_box_append(GTK_BOX(pbox), ss);
+    gtk_popover_set_child(GTK_POPOVER(pop), pbox);
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(sess), pop);
+    gtk_box_append(GTK_BOX(file_grp), sess);
     gtk_box_append(GTK_BOX(actions), file_grp);
 
     GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
@@ -242,6 +265,17 @@ static GtkWidget *build_cube_bar(AppState *app) {
     gtk_widget_add_css_class(app->slice_total_label, "mono");
     gtk_box_append(GTK_BOX(bar), app->slice_total_label);
 
+    app->stokes_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *sl = gtk_label_new("Stokes");
+    gtk_widget_add_css_class(sl, "key");
+    gtk_box_append(GTK_BOX(app->stokes_box), sl);
+    app->stokes_dd = gtk_drop_down_new_from_strings((const char *const[]){"I", NULL});
+    gtk_widget_set_tooltip_text(app->stokes_dd, "Stokes parameter shown (the cube also has a spectral axis)");
+    g_signal_connect(app->stokes_dd, "notify::selected", G_CALLBACK(on_stokes_changed), app);
+    gtk_box_append(GTK_BOX(app->stokes_box), app->stokes_dd);
+    gtk_widget_set_visible(app->stokes_box, FALSE);
+    gtk_box_append(GTK_BOX(bar), app->stokes_box);
+
     app->spec_label = gtk_label_new("");
     gtk_label_set_width_chars(GTK_LABEL(app->spec_label), 36);
     gtk_label_set_xalign(GTK_LABEL(app->spec_label), 0.0);
@@ -329,7 +363,13 @@ static GtkWidget *build_display_page(AppState *app) {
 
     app->beam_check = gtk_check_button_new_with_label("Show restoring beam");
     gtk_check_button_set_active(GTK_CHECK_BUTTON(app->beam_check), TRUE);
-    gtk_grid_attach(GTK_GRID(dg), app->beam_check, 1, 4, 1, 1);
+    app->grid_check = gtk_check_button_new_with_label("Coordinate grid");
+    gtk_widget_set_tooltip_text(app->grid_check, "RA/Dec (or Galactic, or pixel) grid with labels  (g)");
+    g_signal_connect(app->grid_check, "toggled", G_CALLBACK(on_grid_toggled), app);
+    GtkWidget *bg_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_box_append(GTK_BOX(bg_row), app->beam_check);
+    gtk_box_append(GTK_BOX(bg_row), app->grid_check);
+    gtk_grid_attach(GTK_GRID(dg), bg_row, 1, 4, 1, 1);
     gtk_box_append(GTK_BOX(side), dg);
 
     /* RGB frames: channel whose limits/stretch the controls above edit */
@@ -445,6 +485,137 @@ static GtkWidget *build_display_page(AppState *app) {
     gtk_box_append(GTK_BOX(side), app->cont_sigma_label);
     gtk_box_append(GTK_BOX(side), app->cont_file_label);
 
+    /* ---- Vectors ---- */
+    gtk_box_append(GTK_BOX(side), section_title("Vectors"));
+    GtkWidget *vg = grid_new();
+    app->vec_check = gtk_check_button_new_with_label("Show vectors  (v)");
+    gtk_widget_set_tooltip_text(app->vec_check, "Lines at the angles of a map (e.g. polarization angle) over this image");
+    g_signal_connect(app->vec_check, "toggled", G_CALLBACK(on_vec_toggled), app);
+    gtk_grid_attach(GTK_GRID(vg), app->vec_check, 0, 0, 2, 1);
+    {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6), *lk = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(lk, "linked");
+        gtk_box_append(GTK_BOX(lk), button("Open…", "FITS map of position angles, from north through east "
+                                           "(degrees, or radians)", G_CALLBACK(on_vec_open_clicked), app));
+        app->vec_clear_btn = button("×", "Remove the vectors", G_CALLBACK(on_vec_clear_clicked), app);
+        gtk_box_append(GTK_BOX(lk), app->vec_clear_btn);
+        gtk_box_append(GTK_BOX(row), lk);
+        app->vec_file_label = gtk_label_new("none");
+        gtk_label_set_ellipsize(GTK_LABEL(app->vec_file_label), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_label_set_xalign(GTK_LABEL(app->vec_file_label), 0);
+        gtk_widget_set_hexpand(app->vec_file_label, TRUE);
+        gtk_box_append(GTK_BOX(row), app->vec_file_label);
+        labeled(vg, 1, "Angles", row);
+    }
+    {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6), *lk = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(lk, "linked");
+        app->vec_len_open_btn = button("Open…", "Optional: a map on the angle map's grid whose values set the lengths "
+                                       "(e.g. polarized intensity or fraction)", G_CALLBACK(on_vec_len_open_clicked), app);
+        app->vec_len_clear_btn = button("×", "Constant lengths", G_CALLBACK(on_vec_len_clear_clicked), app);
+        gtk_box_append(GTK_BOX(lk), app->vec_len_open_btn);
+        gtk_box_append(GTK_BOX(lk), app->vec_len_clear_btn);
+        gtk_box_append(GTK_BOX(row), lk);
+        app->vec_len_label = gtk_label_new("constant");
+        gtk_label_set_ellipsize(GTK_LABEL(app->vec_len_label), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_label_set_xalign(GTK_LABEL(app->vec_len_label), 0);
+        gtk_widget_set_hexpand(app->vec_len_label, TRUE);
+        gtk_box_append(GTK_BOX(row), app->vec_len_label);
+        labeled(vg, 2, "Lengths", row);
+    }
+    gtk_box_append(GTK_BOX(side), vg);
+
+    app->vec_opts = grid_new();
+    GtkWidget *og = app->vec_opts;
+    {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        app->vec_unit_dd = gtk_drop_down_new_from_strings((const char *const[]){"Unit from BUNIT", "Degrees", "Radians", NULL});
+        gtk_widget_set_tooltip_text(app->vec_unit_dd, "Unit of the angles (from BUNIT: radians if it says rad, else degrees)");
+        g_signal_connect(app->vec_unit_dd, "notify::selected", G_CALLBACK(on_vec_param_notify), app);
+        gtk_box_append(GTK_BOX(row), app->vec_unit_dd);
+        labeled(og, 0, "Angle unit", row);
+    }
+    {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        app->vec_rot_spin = gtk_spin_button_new_with_range(-180, 180, 1);
+        gtk_spin_button_set_digits(GTK_SPIN_BUTTON(app->vec_rot_spin), 1);
+        gtk_widget_set_tooltip_text(app->vec_rot_spin, "Added to every angle (degrees, counter-clockwise). 90 shows "
+                                    "the magnetic field from E-vector angles (CARTA: rotation offset; casaviewer: "
+                                    "Extra rotation).");
+        g_signal_connect(app->vec_rot_spin, "value-changed", G_CALLBACK(on_vec_param_changed), app);
+        GtkWidget *l = gtk_label_new("°  (90 = B field)");
+        gtk_widget_add_css_class(l, "dim-label");
+        gtk_box_append(GTK_BOX(row), app->vec_rot_spin);
+        gtk_box_append(GTK_BOX(row), l);
+        labeled(og, 1, "Rotation", row);
+    }
+    {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        app->vec_step_spin = gtk_spin_button_new_with_range(1, 500, 1);
+        gtk_widget_set_tooltip_text(app->vec_step_spin, "One vector every N pixels of the angle map");
+        g_signal_connect(app->vec_step_spin, "value-changed", G_CALLBACK(on_vec_param_changed), app);
+        app->vec_size_spin = gtk_spin_button_new_with_range(0.5, 2000, 0.5);
+        gtk_spin_button_set_digits(GTK_SPIN_BUTTON(app->vec_size_spin), 1);
+        gtk_widget_set_tooltip_text(app->vec_size_spin, "Length in pixels of the angle map (for the scale value when "
+                                    "a length map is used)");
+        g_signal_connect(app->vec_size_spin, "value-changed", G_CALLBACK(on_vec_param_changed), app);
+        GtkWidget *l1 = gtk_label_new("px,  length"), *l2 = gtk_label_new("px");
+        gtk_widget_add_css_class(l1, "dim-label");
+        gtk_widget_add_css_class(l2, "dim-label");
+        gtk_box_append(GTK_BOX(row), app->vec_step_spin);
+        gtk_box_append(GTK_BOX(row), l1);
+        gtk_box_append(GTK_BOX(row), app->vec_size_spin);
+        gtk_box_append(GTK_BOX(row), l2);
+        labeled(og, 2, "Every", row);
+    }
+    app->vec_ref_entry = gtk_entry_new();
+    gtk_widget_add_css_class(app->vec_ref_entry, "mono");
+    gtk_widget_set_tooltip_text(app->vec_ref_entry, "Length-map value drawn with the length above (the scale bar). "
+                                "Empty: a round value near the 95th percentile.");
+    g_signal_connect(app->vec_ref_entry, "changed", G_CALLBACK(on_vec_param_changed), app);
+    labeled(og, 3, "Scale value", app->vec_ref_entry);
+    {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        app->vec_min_entry = gtk_entry_new();
+        gtk_entry_set_placeholder_text(GTK_ENTRY(app->vec_min_entry), "length ≥");
+        gtk_widget_set_tooltip_text(app->vec_min_entry, "Hide vectors where the length map is below this value");
+        app->vec_sigma_entry = gtk_entry_new();
+        gtk_entry_set_placeholder_text(GTK_ENTRY(app->vec_sigma_entry), "image ≥ … σ");
+        gtk_widget_set_tooltip_text(app->vec_sigma_entry, "Hide vectors where this image is below this many σ "
+                                    "(its clipped rms)");
+        GtkWidget *ents[] = {app->vec_min_entry, app->vec_sigma_entry};
+        for (int i = 0; i < 2; i++) {
+            gtk_widget_add_css_class(ents[i], "mono");
+            gtk_editable_set_width_chars(GTK_EDITABLE(ents[i]), 8);
+            gtk_widget_set_hexpand(ents[i], TRUE);
+            g_signal_connect(ents[i], "changed", G_CALLBACK(on_vec_param_changed), app);
+            gtk_box_append(GTK_BOX(row), ents[i]);
+        }
+        labeled(og, 4, "Show where", row);
+    }
+    app->vec_color_btn = color_button_new();
+    gtk_widget_set_tooltip_text(app->vec_color_btn, "Vector colour");
+    color_button_set(app->vec_color_btn, 1.0, 0.85, 0.2);
+    g_signal_connect(app->vec_color_btn, "notify::rgba", G_CALLBACK(on_vec_param_notify), app);
+    app->vec_width_spin = width_spin_new(1.5);
+    g_signal_connect(app->vec_width_spin, "value-changed", G_CALLBACK(on_vec_param_changed), app);
+    {
+        GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_box_append(GTK_BOX(row), app->vec_color_btn);
+        gtk_box_append(GTK_BOX(row), app->vec_width_spin);
+        labeled(og, 5, "Line", row);
+    }
+    gtk_box_append(GTK_BOX(side), og);
+    app->vec_status_label = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(app->vec_status_label), 0.0);
+    gtk_label_set_wrap(GTK_LABEL(app->vec_status_label), TRUE);
+    gtk_widget_add_css_class(app->vec_status_label, "hint");
+    gtk_box_append(GTK_BOX(side), app->vec_status_label);
+    gtk_widget_set_sensitive(app->vec_opts, FALSE);
+    gtk_widget_set_sensitive(app->vec_clear_btn, FALSE);
+    gtk_widget_set_sensitive(app->vec_len_open_btn, FALSE);
+    gtk_widget_set_sensitive(app->vec_len_clear_btn, FALSE);
+
     /* ---- Mouse ---- */
     gtk_box_append(GTK_BOX(side), section_title("Mouse"));
     GtkWidget *mg = grid_new();
@@ -468,6 +639,19 @@ static GtkWidget *build_measure_page(AppState *app) {
     app->inf_size = kv_row(ig, 1, "Size");
     app->inf_unit = kv_row(ig, 2, "Unit");
     app->inf_beam = kv_row(ig, 3, "Beam");
+    {                                    /* "Set…" next to the beam value */
+        g_object_ref(app->inf_beam);
+        gtk_grid_remove(GTK_GRID(ig), app->inf_beam);
+        GtkWidget *hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_box_append(GTK_BOX(hb), app->inf_beam);
+        g_object_unref(app->inf_beam);
+        GtkWidget *bb = button("Set…", "Set the beam by hand (when the header has none, or to replace it)",
+                               G_CALLBACK(on_beam_set_clicked), app);
+        gtk_widget_add_css_class(bb, "flat");
+        gtk_widget_set_valign(bb, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(hb), bb);
+        gtk_grid_attach(GTK_GRID(ig), hb, 1, 3, 1, 1);
+    }
     app->inf_pix = kv_row(ig, 4, "Pixel");
     app->inf_ppb = kv_row(ig, 5, "Pixels/beam");
     app->inf_rms = kv_row(ig, 6, "Noise (σ)");
@@ -496,6 +680,31 @@ static GtkWidget *build_measure_page(AppState *app) {
     gtk_box_append(GTK_BOX(sel), del);
     gtk_box_append(GTK_BOX(row1), sel);
     gtk_box_append(GTK_BOX(side), row1);
+    app->auto_name_check = gtk_check_button_new_with_label("Name new regions (Circle_1, …)");
+    gtk_check_button_set_active(GTK_CHECK_BUTTON(app->auto_name_check), app->auto_name);
+    gtk_widget_set_tooltip_text(app->auto_name_check, "Names are optional: untick to draw unnamed regions. "
+                                "Double-click a region to give it a name or remove it.");
+    g_signal_connect(app->auto_name_check, "toggled", G_CALLBACK(on_auto_name_toggled), app);
+    {                                    /* name check, then Undo / Redo on the right */
+        GtkWidget *nrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        gtk_widget_set_hexpand(app->auto_name_check, TRUE);
+        gtk_box_append(GTK_BOX(nrow), app->auto_name_check);
+        GtkWidget *ur = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_add_css_class(ur, "linked");
+#ifdef __APPLE__
+        app->undo_btn = button("↶", "Undo the last region change  (⌘Z)", G_CALLBACK(on_undo_clicked), app);
+        app->redo_btn = button("↷", "Redo  (⇧⌘Z)", G_CALLBACK(on_redo_clicked), app);
+#else
+        app->undo_btn = button("↶", "Undo the last region change  (Ctrl+Z)", G_CALLBACK(on_undo_clicked), app);
+        app->redo_btn = button("↷", "Redo  (Shift+Ctrl+Z)", G_CALLBACK(on_redo_clicked), app);
+#endif
+        gtk_box_append(GTK_BOX(ur), app->undo_btn);
+        gtk_box_append(GTK_BOX(ur), app->redo_btn);
+        gtk_widget_set_sensitive(app->undo_btn, FALSE);
+        gtk_widget_set_sensitive(app->redo_btn, FALSE);
+        gtk_box_append(GTK_BOX(nrow), ur);
+        gtk_box_append(GTK_BOX(side), nrow);
+    }
 
     GtkWidget *srow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget *sk = gtk_label_new("Style");
@@ -664,7 +873,10 @@ static GtkWidget *build_sidebar(AppState *app) {
 
     GtkWidget *stack = gtk_stack_new();
     gtk_stack_set_transition_type(GTK_STACK(stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
-    gtk_stack_add_titled(GTK_STACK(stack), build_display_page(app), "display", "Display & contours");
+    GtkWidget *dscroll = gtk_scrolled_window_new();          /* the panel scrolls on small screens */
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(dscroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(dscroll), build_display_page(app));
+    gtk_stack_add_titled(GTK_STACK(stack), dscroll, "display", "Display & contours");
     GtkWidget *mscroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(mscroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(mscroll), build_measure_page(app));
@@ -702,6 +914,7 @@ void activate(GtkApplication *gtk_app, gpointer user_data) {
 
     app->window = gtk_application_window_new(gtk_app);
     gtk_window_set_title(GTK_WINDOW(app->window), "Brewer");
+    undo_install_shortcuts(app);
     gtk_widget_add_css_class(app->window, "app-window");
     gtk_window_set_default_size(GTK_WINDOW(app->window), 1440, 900);
 

@@ -84,7 +84,7 @@ static void spec_ylabel(const SpecJob *j, int q, bool markup, char *buf, size_t 
     static const char *names[] = {"Mean surface brightness", "Median surface brightness", "Peak surface brightness",
                                   "Integrated flux density"};
     char unit[96];
-    if (q == SQ_FLUX) snprintf(unit, sizeof(unit), "mJy");
+    if (q == SQ_FLUX) snprintf(unit, sizeof(unit), "%s", j->flux_unit);
     else if (markup && strcmp(j->yunit, "mJy/beam") == 0) snprintf(unit, sizeof(unit), "mJy beam<sup>−1</sup>");
     else snprintf(unit, sizeof(unit), "%s", j->yunit);
     snprintf(buf, n, "%s (%s)%s", names[q], unit, (j->bg_sub && j->nbkg) ? ", bkg-subtracted" : "");
@@ -171,6 +171,7 @@ static gpointer spec_thread(gpointer data) {
     for (long c = 0; ok && c < j->nchan; c++) {
         if (g_atomic_int_get(&j->cancel)) break;
         if (im->cube_axis >= 0) fpix[im->cube_axis] = lpix[im->cube_axis] = c + 1;
+        if (im->stokes_axis >= 0 && im->stokes_axis != im->cube_axis) fpix[im->stokes_axis] = lpix[im->stokes_axis] = j->stokes + 1;
         g_mutex_lock(&g_fits_lock);
         fpix[0] = ex0 + 1; lpix[0] = ex1 + 1; fpix[1] = ey0 + 1; lpix[1] = ey1 + 1;
         fits_read_subset(fp, TFLOAT, fpix, lpix, inc, &nul, buf, &anyn, &st);
@@ -244,9 +245,11 @@ static gpointer spec_thread(gpointer data) {
         pix_stats(vals, n, &ps);
         p->npix = n;
         p->mean = ps.mean; p->median = ps.median; p->std = ps.std; p->minv = ps.min; p->maxv = ps.max;
-        p->nbeams = eff / j->ppb;
-        p->flux = wsum / j->ppb * j->to_mjy;
-        p->err_stat = sigma * sqrt(fmax(0.0, p->nbeams)) * j->to_mjy;
+        double ppb = j->ppb_chan[c], npb = j->npb_chan[c];
+        p->nbeams = eff / npb;
+        p->flux = wsum / ppb * j->to_mjy;
+        if (j->flux_per == PER_BEAM) p->err_stat = sigma * sqrt(fmax(0.0, p->nbeams)) * j->to_mjy;
+        else p->err_stat = sigma / ppb * sqrt(fmax(0.0, eff * (isfinite(npb) ? npb : 1.0))) * j->to_mjy;
         p->err_cal = j->cal_frac * fabs(p->flux);
         p->sigma = sigma;
         p->bgmean = bgmean;
@@ -310,7 +313,8 @@ static void spec_plot(cairo_t *cr, SpecJob *j, double W, double H, bool print, c
     char *bn = g_path_get_basename(j->img.filepath);
     snprintf(title, sizeof(title), "%s · %s", j->reg.name, bn);
     g_free(bn);
-    if (np == 0) plot_message(&P, W, H, g_atomic_int_get(&j->failed) ? "No data" : "Reading channels…");
+    if (np == 0 && q == SQ_FLUX && j->flux_why[0] && g_atomic_int_get(&j->done) > 0) plot_message(&P, W, H, j->flux_why);
+    else if (np == 0) plot_message(&P, W, H, g_atomic_int_get(&j->failed) ? "No data" : "Reading channels…");
     else if (plot_layout(&P, W, H, xlab, ylab, title)) {
         if (!print) { j->pl_x0 = P.px0; j->pl_w = P.pw; j->pl_xmin = P.xmin; j->pl_xmax = P.xmax; }
 #define PX(v) plot_px(&P, (v))
@@ -398,7 +402,7 @@ static void spec_update_info(SpecJob *j) {
     format_spectral(&j->img, c, spec, sizeof(spec));
     const SpecPoint *p = &j->pts[c];
     snprintf(buf, sizeof(buf), "ch %ld%s%s · %.5g ± %.3g %s · N = %ld px · σ = %.4g %s",
-             c + 1, spec[0] ? " · " : "", spec, y, e, q == SQ_FLUX ? "mJy" : j->yunit, p->npix,
+             c + 1, spec[0] ? " · " : "", spec, y, e, q == SQ_FLUX ? j->flux_unit : j->yunit, p->npix,
              p->sigma * j->ysc, j->yunit);
     gtk_label_set_text(GTK_LABEL(j->info), buf);
 }
@@ -457,11 +461,14 @@ static gboolean spec_tick(gpointer u) {
 }
 
 static void spec_job_free(SpecJob *j) {
+    wcs_unref(&j->img);
     free(j->reg.poly_x);
     free(j->reg.poly_y);
     for (int b = 0; b < j->nbkg; b++) { free(j->bkg[b].poly_x); free(j->bkg[b].poly_y); }
     g_free(j->bkg);
     g_free(j->pts);
+    g_free(j->ppb_chan);
+    g_free(j->npb_chan);
     g_free(j);
 }
 
@@ -493,6 +500,8 @@ static bool spec_write_csv(SpecJob *j, const char *path) {
             a, b, lon, lat, size);
     fprintf(fp, "# noise=%s bkg_subtracted=%s calibration_uncertainty_percent=%.4g unit=%s\n", j->noise_src,
             (j->bg_sub && j->nbkg) ? "yes" : "no", j->cal_frac * 100.0, j->yunit);
+    if (strcmp(j->flux_unit, "mJy")) fprintf(fp, "# flux_unit=%s\n", j->flux_unit);
+    if (j->flux_why[0]) fprintf(fp, "# %s\n", j->flux_why);
     fprintf(fp, "channel,spectral_value,spectral_ctype,spectral_cunit,npix,mean,median,std,min,max,sigma,"
                 "flux_mJy,flux_err_stat_mJy,flux_err_cal_mJy,flux_err_mJy,beams\n");
     long d = g_atomic_int_get(&j->done);
@@ -514,7 +523,9 @@ static bool spec_csv_cb(void *j, const char *path) { return spec_write_csv(j, pa
 
 static void spec_save_dialog(SpecJob *j, const char *ext) {
     char name[200];
-    snprintf(name, sizeof(name), "%s_spectrum.%s", j->reg.name, ext);
+    char stem[80];
+    region_file_stem(j->reg.name, stem, sizeof(stem));
+    snprintf(name, sizeof(name), "%s_spectrum.%s", stem, ext);
     plot_save_dialog(j->win, j->status, strcmp(ext, "csv") == 0 ? "Save Spectrum Data (CSV)" : "Save Spectrum Plot (PDF or PNG)",
                      name, j->img.filepath, spec_draw_print, spec_csv_cb, j);
 }
@@ -555,7 +566,10 @@ void on_spectrum_clicked(GtkButton *btn, gpointer u) {
     snprintf(j->path, sizeof(j->path), "%s", f->img.filepath);
     j->img = f->img;
     j->img.header_text = NULL;
+    j->img.beam_tab = NULL;              /* per-channel beams: see j->ppb_chan */
+    wcs_ref(&j->img);
     j->reg = region_copy(&f->regions[f->selected_region]);
+    if (!j->reg.name[0]) region_label(f, &f->regions[f->selected_region], j->reg.name, sizeof(j->reg.name));
     j->bg_sub = gtk_check_button_get_active(GTK_CHECK_BUTTON(app->bg_sub_check));
     for (int i = 0; i < f->num_regions; i++)
         if (f->regions[i].role == ROLE_BACKGROUND && i != f->selected_region) j->nbkg++;
@@ -565,8 +579,23 @@ void on_spectrum_clicked(GtkButton *btn, gpointer u) {
         for (int i = 0; i < f->num_regions; i++)
             if (f->regions[i].role == ROLE_BACKGROUND && i != f->selected_region) j->bkg[k++] = region_copy(&f->regions[i]);
     }
-    j->ppb = get_pixels_per_beam(f);
-    j->to_mjy = unit_to_mjy_factor(&f->img);
+    j->stokes = f->stokes;
+    j->ppb_chan = g_new(double, f->img.nslices);
+    j->npb_chan = g_new(double, f->img.nslices);
+    for (long c = 0; c < f->img.nslices; c++) {        /* the beam can change from channel to channel */
+        double a = 0, b = 0;
+        FluxUnits fu;
+        beam_of_plane(f, c, &a, &b, NULL, NULL);
+        flux_units_for(f, a, b, &fu);
+        j->ppb_chan[c] = fu.ok ? fu.ppb : NAN;
+        j->npb_chan[c] = fu.npb;
+        if (c == 0 || (!fu.ok && !j->flux_why[0])) {
+            j->to_mjy = fu.to_mjy;
+            j->flux_per = fu.per;
+            snprintf(j->flux_unit, sizeof j->flux_unit, "%s", fu.flux_unit[0] ? fu.flux_unit : "mJy");
+            snprintf(j->flux_why, sizeof j->flux_why, "%s", fu.why);
+        }
+    }
     j->cal_frac = app->cal_frac;
     stat_unit(&f->img, &j->ysc, j->yunit, sizeof(j->yunit));
     j->nchan = f->img.nslices;

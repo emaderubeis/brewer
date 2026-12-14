@@ -93,7 +93,7 @@ void prof_refresh(AppState *app) {
         region_prepare(r);
         p->nb = radial_profile(f, r, p->bins);
         p->have = p->nb > 0;
-        snprintf(p->reg_name, sizeof(p->reg_name), "%s", r->name);
+        region_label(f, r, p->reg_name, sizeof(p->reg_name));
         snprintf(p->file, sizeof(p->file), "%s", f->img.filepath);
         stat_unit(&f->img, &p->ysc, p->unit, sizeof(p->unit));
         p->xsc = f->img.has_wcs ? pixel_scale_arcsec(&f->img) : 1.0;
@@ -295,7 +295,9 @@ static bool prof_csv_cb(void *p, const char *path) { return prof_write_csv(p, pa
 static void prof_save_dialog(ProfWin *p, const char *ext) {
     if (!p->have) return;
     char name[200];
-    snprintf(name, sizeof(name), "%s_profile.%s", p->reg_name, ext);
+    char stem[80];
+    region_file_stem(p->reg_name, stem, sizeof(stem));
+    snprintf(name, sizeof(name), "%s_profile.%s", stem, ext);
     plot_save_dialog(p->win, p->status, !strcmp(ext, "csv") ? "Save radial profile data (CSV)" : "Save radial profile plot (PDF or PNG)",
                      name, p->file, prof_draw_print, prof_csv_cb, p);
 }

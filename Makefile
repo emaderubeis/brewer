@@ -8,9 +8,26 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-unknown-pragmas
 PREFIX  ?= /usr/local
-PKGS     = gtk4 cfitsio
-CPPFLAGS += $(shell pkg-config --cflags $(PKGS))
-LDLIBS   += $(shell pkg-config --libs $(PKGS)) -lcurl -lm
+PKGS     = gtk4 cfitsio wcslib
+# libcurl through pkg-config when it knows it, else the system library
+CURL    := $(shell pkg-config --exists libcurl 2>/dev/null && echo libcurl)
+# stop early, naming what is missing (not for make clean)
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+  ifeq ($(shell command -v pkg-config),)
+    $(error pkg-config is not installed (see README, Build))
+  endif
+  MISSING := $(shell for p in $(PKGS); do pkg-config --exists $$p || echo $$p; done)
+  ifneq ($(MISSING),)
+    $(error pkg-config cannot find: $(MISSING). Install their development packages, or set PKG_CONFIG_PATH (see README, Build))
+  endif
+  ifeq ($(CURL),)
+    ifeq ($(shell printf '\043include <curl/curl.h>\n' | $(CC) -E -x c - >/dev/null 2>&1 && echo ok),)
+      $(error libcurl development files are missing (curl/curl.h; see README, Build))
+    endif
+  endif
+endif
+CPPFLAGS += $(shell pkg-config --cflags $(PKGS) $(CURL))
+LDLIBS   += $(shell pkg-config --libs $(PKGS) $(CURL)) $(if $(CURL),,-lcurl) -lm
 
 ifeq ($(OPENMP),1)
   ifeq ($(shell uname),Darwin)
@@ -27,7 +44,7 @@ SRC  = $(filter-out src/unity.c,$(wildcard src/*.c))
 OBJ  = $(SRC:src/%.c=build/%.o)
 
 brewer: $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
 build/%.o: src/%.c | build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
@@ -38,8 +55,8 @@ build:
 test: build/test_core
 	./build/test_core
 
-build/test_core: tests/test_core.c tests/reference.h $(wildcard src/*.c src/*.h) | build
-	$(CC) $(CPPFLAGS) $(CFLAGS) -Wno-unused-function -o $@ tests/test_core.c $(LDLIBS)
+build/test_core: tests/test_core.c tests/reference.h tests/reference_wcs.h tests/reference_pa.h $(wildcard src/*.c src/*.h) | build
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -Wno-unused-function -o $@ tests/test_core.c $(LDLIBS)
 
 app: brewer
 	./make_app.sh -e ./brewer $(if $(ICON),-i $(ICON))

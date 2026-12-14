@@ -172,8 +172,8 @@ static void hips_update_grid_info(struct HipsWin *h) {
     bool whole = gtk_drop_down_get_selected(GTK_DROP_DOWN(h->area)) == 1;
     char buf[400];
     if (!f || !frame_loaded(f)) snprintf(buf, sizeof(buf), "Load an image with a celestial WCS first.");
-    else if (!f->img.has_wcs) snprintf(buf, sizeof(buf), "Frame %d has no celestial WCS (RA/Dec or GLON/GLAT, TAN/SIN).",
-                                       frame_number(app, f));
+    else if (!f->img.has_wcs) snprintf(buf, sizeof(buf), "Frame %d has no celestial WCS%s%s", frame_number(app, f),
+                                       f->img.wcs_note[0] ? ": " : ".", f->img.wcs_note);
     else if (!hips_grid(f, whole, &o, &d)) snprintf(buf, sizeof(buf), "The view is too small.");
     else {
         double ra, dec;
@@ -184,7 +184,8 @@ static void hips_update_grid_info(struct HipsWin *h) {
         double ps = pixel_scale_arcsec(&o);
         snprintf(buf, sizeof(buf), "→ %ld × %ld px at %.3g″ (%.3g′ × %.3g′), centre %s %s, %s grid of frame %d%s",
                  o.width, o.height, ps, o.width * ps / 60.0, o.height * ps / 60.0, a, b,
-                 o.is_sin_proj ? "SIN" : "TAN", frame_number(app, f), d > 1 ? " (binned)" : "");
+                 o.proj, frame_number(app, f), d > 1 ? " (binned)" : "");
+        wcs_unref(&o);
     }
     gtk_label_set_text(GTK_LABEL(h->grid_info), buf);
     gtk_widget_set_sensitive(h->go_btn, h->job || (f && f->img.has_wcs));

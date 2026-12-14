@@ -1,5 +1,5 @@
 /* unity.c — the whole program in one compilation unit, for building without make:
- *   cc -O2 -o brewer src/unity.c $(pkg-config --cflags --libs gtk4 cfitsio) -lcurl -lm */
+ *   cc -O2 -o brewer src/unity.c $(pkg-config --cflags --libs gtk4 cfitsio wcslib libcurl) -lm */
 #include "util.c"
 #include "wcs.c"
 #include "fits.c"
@@ -8,6 +8,7 @@
 #include "colormap.c"
 #include "render.c"
 #include "rgb.c"
+#include "beam.c"
 #include "regions.c"
 #include "regfile.c"
 #include "coords.c"
@@ -28,4 +29,11 @@
 #include "win_profile.c"
 #include "win_lineprof.c"
 #include "dlg_region.c"
+#include "dlg_beam.c"
+#include "dlg_hdu.c"
+#include "undo.c"
+#include "vectors.c"
+#include "catalog.c"
+#include "win_catalog.c"
+#include "session.c"
 #include "main.c"

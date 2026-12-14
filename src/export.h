@@ -12,3 +12,6 @@ void x_text(cairo_t *cr, PangoLayout *l, const char *text, bool markup,
         double x, double y, double xa, double ya, double angle);
 
 void on_export_fig_clicked(GtkButton *btn, gpointer u);
+
+/* Coordinate grid with labels over the visible part of the image (screen) */
+void draw_screen_grid(cairo_t *cr, Frame *f, int W, int H);

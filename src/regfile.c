@@ -4,7 +4,44 @@
 /* -------------------------------------------------------------------------
  * DS9 Region management & .reg file I/O
  * ------------------------------------------------------------------------- */
+/* DS9 text={…} (or text="…"): copy the text to out and blank it in line, so that words
+ * inside a name (e.g. "background") are not read as properties. */
+bool ds9_take_text(char *line, char *out, size_t n) {
+    char *t = strstr(line, "text=");
+    if (!t || n == 0) return false;
+    char open = t[5], close = open == '{' ? '}' : open;
+    if (open != '{' && open != '"' && open != '\'') return false;
+    char *e = strchr(t + 6, close);
+    if (!e) return false;
+    snprintf(out, n, "%.*s", (int)(e - (t + 6)), t + 6);
+    g_strstrip(out);
+    memset(t, ' ', (size_t)(e - t + 1));
+    return true;
+}
+
+/* Name shown for a region: its name, or "#3 circle" for an unnamed one */
+const char *region_label(const Frame *f, const DS9Region *r, char *buf, size_t n) {
+    if (r->name[0]) { snprintf(buf, n, "%s", r->name); return buf; }
+    static const char *const kind[] = {"circle", "ellipse", "box", "polygon", "annulus", "line"};
+    long idx = f ? (long)(r - f->regions) + 1 : 0;
+    snprintf(buf, n, "#%ld %s", idx, (int)r->type >= 0 && (int)r->type < 6 ? kind[r->type] : "region");
+    return buf;
+}
+
+/* File-name stem for exports: the label with anything but letters, digits, '-' and '_' replaced */
+void region_file_stem(const char *label, char *buf, size_t n) {
+    size_t k = 0;
+    for (const char *c = label; *c && k + 1 < n; c++) {
+        unsigned char u = (unsigned char)*c;
+        if (u == '#') continue;
+        buf[k++] = (isalnum(u) || u == '-' || u == '_' || u >= 0x80) ? (char)u : '_';
+    }
+    buf[k] = 0;
+    if (!k) snprintf(buf, n, "region");
+}
+
 void add_region(Frame *f, DS9Region reg) {
+    if (!f->batch_regions) regions_checkpoint(f);
     if (f->num_regions >= f->cap_regions) {
         int new_cap = f->cap_regions == 0 ? 16 : f->cap_regions * 2;
         DS9Region *nr = realloc(f->regions, (size_t)new_cap * sizeof(DS9Region));
@@ -12,7 +49,7 @@ void add_region(Frame *f, DS9Region reg) {
         f->regions = nr;
         f->cap_regions = new_cap;
     }
-    if (reg.name[0] == '\0') {
+    if (reg.name[0] == '\0' && f->app->auto_name && !f->batch_regions) {   /* files keep unnamed regions unnamed */
         const char *prefix = reg.type == REG_CIRCLE ? "Circle" :
                              reg.type == REG_ELLIPSE ? "Ellipse" :
                              reg.type == REG_RECT ? "Box" :
@@ -86,6 +123,7 @@ void load_ds9_file(Frame *f, const char *filepath) {
 
     char line[4096];
     bool is_sky = false;
+    regions_checkpoint(f);               /* the whole file is one step */
     f->batch_regions = true;
 
     while (fgets(line, sizeof(line), fp)) {
@@ -114,6 +152,8 @@ void load_ds9_file(Frame *f, const char *filepath) {
         }
         if (*p == '\0') continue;
 
+        char rname[64] = "";
+        ds9_take_text(p, rname, sizeof(rname));           /* text={name}; removed from the line */
         RegionRole role = strstr(p, "background") ? ROLE_BACKGROUND : ROLE_SOURCE;
         LineStyle rst = {0};
         char *hash = strchr(p, '#');
@@ -151,6 +191,7 @@ void load_ds9_file(Frame *f, const char *filepath) {
         memset(&reg, 0, sizeof(reg));
         reg.role = role;
         reg.style = rst;
+        snprintf(reg.name, sizeof(reg.name), "%s", rname);
 
         if (strcmp(shape, "circle") == 0 && nargs >= 3) {
             reg.type = REG_CIRCLE;
@@ -213,13 +254,16 @@ void load_ds9_file(Frame *f, const char *filepath) {
     gtk_widget_queue_draw(f->area);
 }
 
-void save_ds9_file(const Frame *f, const char *filepath) {
+void save_ds9_file(const Frame *f, const char *filepath) { save_ds9_file_ex(f, filepath, false); }
+
+/* image_coords: write pixel coordinates even when the image has a WCS (sessions: exact round trip) */
+void save_ds9_file_ex(const Frame *f, const char *filepath, bool image_coords) {
     FILE *fp = fopen(filepath, "w");
     if (!fp) return;
 
     fprintf(fp, "# Region file format: DS9 version 4.1\n");
     fprintf(fp, "global width=2 font=\"helvetica 10 normal roman\"\n");
-    bool use_sky = f->img.has_wcs && !f->img.is_galactic;
+    bool use_sky = !image_coords && f->img.has_wcs && !f->img.is_galactic;
     fprintf(fp, "%s\n", use_sky ? "fk5" : "image");
 
     double pix_scale_arcsec = pixel_scale_arcsec(&f->img);
@@ -236,7 +280,9 @@ void save_ds9_file(const Frame *f, const char *filepath) {
                 if (!reg->style.has_color)    /* keep the role colour by name */
                     memcpy(props, reg->role == ROLE_BACKGROUND ? "color=red    " : "color=green  ", 13);
             } else snprintf(props, sizeof(props), "color=%s", reg->role == ROLE_BACKGROUND ? "red" : "green");
-            snprintf(tag, sizeof(tag), " # %s%s", props, reg->role == ROLE_BACKGROUND ? " background" : "");
+            char txt[80] = "";
+            if (reg->name[0]) snprintf(txt, sizeof(txt), " text={%s}", reg->name);
+            snprintf(tag, sizeof(tag), " # %s%s%s", props, reg->role == ROLE_BACKGROUND ? " background" : "", txt);
         }
 
         if (use_sky) {
@@ -272,25 +318,25 @@ void save_ds9_file(const Frame *f, const char *filepath) {
             }
         } else {
             if (reg->type == REG_CIRCLE) {
-                fprintf(fp, "circle(%.2f,%.2f,%.2f)%s\n", reg->cx + 1.0, reg->cy + 1.0, reg->r1, tag);
+                fprintf(fp, "circle(%.4f,%.4f,%.4f)%s\n", reg->cx + 1.0, reg->cy + 1.0, reg->r1, tag);
             } else if (reg->type == REG_ELLIPSE) {
-                fprintf(fp, "ellipse(%.2f,%.2f,%.2f,%.2f,%.2f)%s\n",
+                fprintf(fp, "ellipse(%.4f,%.4f,%.4f,%.4f,%.4f)%s\n",
                         reg->cx + 1.0, reg->cy + 1.0, reg->r1, reg->r2, reg->angle_deg, tag);
             } else if (reg->type == REG_RECT) {
-                fprintf(fp, "box(%.2f,%.2f,%.2f,%.2f,%.2f)%s\n", reg->cx + 1.0, reg->cy + 1.0,
+                fprintf(fp, "box(%.4f,%.4f,%.4f,%.4f,%.4f)%s\n", reg->cx + 1.0, reg->cy + 1.0,
                         2.0 * reg->r1, 2.0 * reg->r2, reg->angle_deg, tag);
             } else if (reg->type == REG_ANNULUS && reg->ann_n >= 2) {
-                fprintf(fp, "annulus(%.2f,%.2f", reg->cx + 1.0, reg->cy + 1.0);
-                for (int k = 0; k < reg->ann_n; k++) fprintf(fp, ",%.3f", reg->ann_r[k]);
+                fprintf(fp, "annulus(%.4f,%.4f", reg->cx + 1.0, reg->cy + 1.0);
+                for (int k = 0; k < reg->ann_n; k++) fprintf(fp, ",%.4f", reg->ann_r[k]);
                 fprintf(fp, ")%s\n", tag);
             } else if (reg->type == REG_LINE) {
                 double ax, ay, bx, by;
                 line_ends(reg, &ax, &ay, &bx, &by);
-                fprintf(fp, "line(%.2f,%.2f,%.2f,%.2f) # line=0 1 %s\n", ax + 1.0, ay + 1.0, bx + 1.0, by + 1.0, tag + 3);
+                fprintf(fp, "line(%.4f,%.4f,%.4f,%.4f) # line=0 1 %s\n", ax + 1.0, ay + 1.0, bx + 1.0, by + 1.0, tag + 3);
             } else if (reg->type == REG_POLYGON && reg->poly_n >= 3) {
                 fprintf(fp, "polygon(");
                 for (int v = 0; v < reg->poly_n; v++)
-                    fprintf(fp, "%s%.2f,%.2f", v > 0 ? "," : "", reg->poly_x[v] + 1.0, reg->poly_y[v] + 1.0);
+                    fprintf(fp, "%s%.4f,%.4f", v > 0 ? "," : "", reg->poly_x[v] + 1.0, reg->poly_y[v] + 1.0);
                 fprintf(fp, ")%s\n", tag);
             }
         }

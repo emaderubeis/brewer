@@ -13,7 +13,7 @@
 #
 # Example:
 #   make
-#   ./make_app.sh -i logo.png --install        (or: make app)
+#   ./make_app.sh -i logo.png --install        (make app builds the same app without --install)
 #
 # Messages printed by the app (stdout/stderr) go to ~/Library/Logs/Brewer.log
 
@@ -156,7 +156,10 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 # ---------------------------------------------------------------- checks
 if command -v otool >/dev/null; then
     missing=$(otool -L "$APP/Contents/MacOS/brewer-bin" | awk 'NR>1{print $1}' | while read -r lib; do
-        case "$lib" in @*) ;; *) [ -e "$lib" ] || echo "$lib" ;; esac; done)
+        # skip @rpath/… and system libraries (since macOS 11 they live in the dyld cache, not on disk);
+        # no "case" here: bash 3.2 misparses it inside $( )
+        if [ "${lib#@}" = "$lib" ] && [ "${lib#/usr/lib/}" = "$lib" ] && [ "${lib#/System/}" = "$lib" ] &&
+           [ ! -e "$lib" ]; then echo "$lib"; fi; done)
     if [ -n "$missing" ]; then
         echo "Warning: these libraries are missing on this Mac:"; echo "$missing"
     fi

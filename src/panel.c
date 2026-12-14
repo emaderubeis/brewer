@@ -86,7 +86,7 @@ void update_info_panel(AppState *app) {
     }
     const FITSImage *im = &f->img;
     char buf[256];
-    char *bname = g_path_get_basename(im->filepath);
+    char *bname = image_display_name(im);
     gtk_label_set_text(GTK_LABEL(app->inf_file), bname);
     gtk_widget_set_tooltip_text(app->inf_file, im->filepath);
     g_free(bname);
@@ -96,26 +96,20 @@ void update_info_panel(AppState *app) {
     else
         snprintf(buf, sizeof(buf), "%ld × %ld   (BITPIX %d)", im->width, im->height, im->bitpix);
     gtk_label_set_text(GTK_LABEL(app->inf_size), buf);
-    gtk_label_set_text(GTK_LABEL(app->inf_unit), im->bunit);
-
-    if (im->bmaj_arcsec > 0 && im->bmin_arcsec > 0) {
-        char a[32], b[32];
-        fmt_angle_arcsec(im->bmaj_arcsec, a, sizeof(a));
-        fmt_angle_arcsec(im->bmin_arcsec, b, sizeof(b));
-        snprintf(buf, sizeof(buf), "%s × %s,  PA %.1f°", a, b, im->bpa_deg);
-    } else {
-        snprintf(buf, sizeof(buf), "not in header");
-    }
-    gtk_label_set_text(GTK_LABEL(app->inf_beam), buf);
+    gtk_label_set_text(GTK_LABEL(app->inf_unit), im->bunit[0] ? im->bunit : "— (no BUNIT)");
+    update_beam_info(app);
 
     if (im->has_wcs) {
         char a[32];
         fmt_angle_arcsec(pixel_scale_arcsec(im), a, sizeof(a));
-        snprintf(buf, sizeof(buf), "%s  (%s%s)", a, im->is_sin_proj ? "SIN" : "TAN", im->is_galactic ? ", galactic" : "");
+        char fr[40];
+        snprintf(buf, sizeof(buf), "%s  (%s, %s%s)", a, im->proj[0] ? im->proj : (im->is_sin_proj ? "SIN" : "TAN"),
+                 sky_frame_name(im, fr, sizeof fr), im->wl ? ", WCSLIB" : "");
     } else {
         snprintf(buf, sizeof(buf), "no celestial WCS");
     }
     gtk_label_set_text(GTK_LABEL(app->inf_pix), buf);
+    gtk_widget_set_tooltip_text(app->inf_pix, im->wcs_note[0] ? im->wcs_note : NULL);
     gtk_label_set_text(GTK_LABEL(app->inf_ppb), "—");
     gtk_label_set_text(GTK_LABEL(app->inf_rms), "—");
 }
@@ -147,12 +141,48 @@ void update_contour_label(AppState *app) {
     gtk_label_set_text(GTK_LABEL(app->cont_sigma_label), buf);
 }
 
-void update_reg_footnote(AppState *app) {
+/* Beam row of the Image panel: the beam of the shown plane and where it comes from */
+void update_beam_info(AppState *app) {
+    Frame *f = app->cur;
     char buf[200];
-    if (app->cal_frac > 0)
-        snprintf(buf, sizeof(buf), "Peak in mJy/beam · ± = √[(σ√N_beams)² + (%.3g%% × S)²]", app->cal_frac * 100.0);
+    if (!frame_loaded(f)) return;
+    const FITSImage *im = &f->img;
+    if (im->bmaj_arcsec > 0 && im->bmin_arcsec > 0) {
+        char a[32], b[32];
+        fmt_angle_arcsec(im->bmaj_arcsec, a, sizeof(a));
+        fmt_angle_arcsec(im->bmin_arcsec, b, sizeof(b));
+        snprintf(buf, sizeof(buf), "%s × %s, PA %.4g°%s%s%s", a, b, im->bpa_deg,
+                 im->beam_src == BEAM_HEADER || im->beam_src == BEAM_RGB ? "" : "  (",
+                 im->beam_src == BEAM_HEADER || im->beam_src == BEAM_RGB ? "" : beam_source_name(im->beam_src),
+                 im->beam_src == BEAM_HEADER || im->beam_src == BEAM_RGB ? "" : ")");
+    } else {
+        snprintf(buf, sizeof(buf), "none in the header");
+    }
+    gtk_label_set_text(GTK_LABEL(app->inf_beam), buf);
+    if (im->beam_tab)
+        snprintf(buf, sizeof(buf), "%ld channel%s × %d polarization%s in the BEAMS table", im->beam_nchan,
+                 im->beam_nchan == 1 ? "" : "s", im->beam_npol, im->beam_npol == 1 ? "" : "s");
+    gtk_widget_set_tooltip_text(app->inf_beam, im->beam_tab ? buf : NULL);
+}
+
+void update_reg_footnote(AppState *app) {
+    char buf[240];
+    Frame *f = app->cur;
+    FluxUnits fu = {0};
+    if (frame_loaded(f)) flux_units(f, &fu);
+    double sc;
+    char unit[64] = "mJy/beam";
+    if (frame_loaded(f)) stat_unit(&f->img, &sc, unit, sizeof unit);
+    if (frame_loaded(f) && !fu.ok)
+        snprintf(buf, sizeof(buf), "%s", fu.why);
+    else if (fu.ok && fu.per != PER_BEAM)
+        snprintf(buf, sizeof(buf), "S in %s, peak in %s · ± from σ and %s%s", fu.flux_unit, unit,
+                 isfinite(fu.npb) ? "the beam area" : "independent pixels (no beam)",
+                 app->cal_frac > 0 ? " and the calibration term" : "");
+    else if (app->cal_frac > 0)
+        snprintf(buf, sizeof(buf), "Peak in %s · ± = √[(σ√N_beams)² + (%.3g%% × S)²]", unit, app->cal_frac * 100.0);
     else
-        snprintf(buf, sizeof(buf), "Peak in mJy/beam · ± = σ × √N_beams  (no calibration term)");
+        snprintf(buf, sizeof(buf), "Peak in %s · ± = σ × √N_beams  (no calibration term)", unit);
     gtk_label_set_text(GTK_LABEL(app->reg_foot), buf);
 }
 
@@ -200,13 +230,15 @@ void refresh_region_list(AppState *app) {
             fmt_mjy(reg->flux_mjy, s, sizeof(s));
             fmt_mjy(reg->flux_err_mjy, e, sizeof(e));
             fmt_mjy(reg->peak_mjy_bm, p, sizeof(p));
-            snprintf(nb, sizeof(nb), "%.1f", reg->n_beams);
+            if (isfinite(reg->n_beams)) snprintf(nb, sizeof(nb), "%.1f", reg->n_beams);
+            else snprintf(nb, sizeof(nb), "—");
         } else {
             snprintf(s, sizeof(s), "%s", reg->type == REG_LINE ? "line" : "outside");
         }
-        const char *cells[N_REG_COLS] = {reg->name, reg->role == ROLE_BACKGROUND ? "bkg" : "src", s, e, p, nb};
+        char lbl[80];
+        const char *cells[N_REG_COLS] = {region_label(f, reg, lbl, sizeof(lbl)), reg->role == ROLE_BACKGROUND ? "bkg" : "src", s, e, p, nb};
         GtkWidget *row = make_reg_row(cells, reg->role == ROLE_BACKGROUND ? "reg-bkg" : NULL);
-        if (reg->valid) {
+        if (reg->valid && isfinite(reg->flux_mjy)) {
             char tip[200], a[32], b[32];
             fmt_mjy(reg->flux_err_stat_mjy, a, sizeof(a));
             fmt_mjy(reg->flux_err_cal_mjy, b, sizeof(b));
@@ -242,6 +274,7 @@ void select_region(Frame *f, int idx) {
 void delete_selected_region(Frame *f) {
     int idx = f->selected_region;
     if (idx < 0 || idx >= f->num_regions) return;
+    regions_checkpoint(f);
     free(f->regions[idx].poly_x);
     free(f->regions[idx].poly_y);
     memmove(&f->regions[idx], &f->regions[idx + 1],
@@ -275,7 +308,8 @@ void update_region_details(AppState *app) {
     }
     const FITSImage *im = &f->img;
     char buf[400], a[64], b[64], c[64], d[64];
-    snprintf(buf, sizeof(buf), "Selected region · %s (%s)", r->name, r->role == ROLE_BACKGROUND ? "background" : "source");
+    char lbl[80];
+    snprintf(buf, sizeof(buf), "Selected region · %s (%s)", region_label(f, r, lbl, sizeof(lbl)), r->role == ROLE_BACKGROUND ? "background" : "source");
     gtk_label_set_text(GTK_LABEL(app->rd_title), buf);
 
     double lon, lat;
@@ -299,7 +333,8 @@ void update_region_details(AppState *app) {
     if (im->has_wcs) {
         double ps = pixel_scale_arcsec(im);
         double ppb = get_pixels_per_beam(f);
-        snprintf(buf, sizeof(buf), "%.4g arcsec²  =  %.3g beams  (%.1f px)", apix * ps * ps, apix / ppb, apix);
+        if (isfinite(ppb)) snprintf(buf, sizeof(buf), "%.4g arcsec²  =  %.3g beams  (%.1f px)", apix * ps * ps, apix / ppb, apix);
+        else snprintf(buf, sizeof(buf), "%.4g arcsec²  (%.1f px)", apix * ps * ps, apix);
     } else {
         snprintf(buf, sizeof(buf), "%.1f px²", apix);
     }
@@ -308,12 +343,16 @@ void update_region_details(AppState *app) {
     snprintf(buf, sizeof(buf), "%ld  (pixel centres inside, NaN excluded)", r->npix);
     gtk_label_set_text(GTK_LABEL(app->rd_npix), buf);
 
-    if (r->valid) {
+    FluxUnits fu;
+    flux_units(f, &fu);
+    if (r->valid && !fu.ok) {
+        snprintf(buf, sizeof(buf), "—  (%s)", fu.why[0] ? fu.why + strlen("No flux densities: ") : "no flux");
+    } else if (r->valid) {
         fmt_mjy(r->flux_mjy, a, sizeof(a));
         fmt_mjy(r->flux_err_mjy, b, sizeof(b));
         fmt_mjy(r->flux_err_stat_mjy, c, sizeof(c));
         fmt_mjy(r->flux_err_cal_mjy, d, sizeof(d));
-        snprintf(buf, sizeof(buf), "%s ± %s mJy   (stat %s, cal %s)", a, b, c, d);
+        snprintf(buf, sizeof(buf), "%s ± %s %s   (stat %s, cal %s)", a, b, fu.flux_unit, c, d);
     } else if (r->type == REG_LINE) {
         snprintf(buf, sizeof(buf), "— (a line has no area; double-click it, or Profile…, for the values along it)");
     } else {
@@ -347,12 +386,13 @@ static const char *kStatCols[] = {"Name", "Role", "RA / l", "Dec / b", "Size", "
 
 static void stats_row_strings(const Frame *f, const DS9Region *r, double sc, char cell[][96]) {
     const FITSImage *im = &f->img;
-    snprintf(cell[0], 96, "%s", r->name);
+    region_label(f, r, cell[0], 96);
     snprintf(cell[1], 96, "%s", r->role == ROLE_BACKGROUND ? "bkg" : "src");
     region_world(im, r, cell[2], 96, cell[3], 96, NULL, NULL);
     fmt_region_size(im, r, cell[4], 96);
     double ppb = get_pixels_per_beam(f);
-    snprintf(cell[5], 96, "%.3g", region_area_pix(r) / ppb);
+    if (isfinite(ppb)) snprintf(cell[5], 96, "%.3g", region_area_pix(r) / ppb);
+    else snprintf(cell[5], 96, "—");
     snprintf(cell[6], 96, "%ld", r->npix);
     if (r->valid) { fmt_mjy(r->flux_mjy, cell[7], 96); fmt_mjy(r->flux_err_mjy, cell[8], 96); }
     else { snprintf(cell[7], 96, "—"); cell[8][0] = '\0'; }
@@ -427,12 +467,13 @@ static void on_stats_copy(GtkButton *b, gpointer u) {
     double ppb = get_pixels_per_beam(f);
     for (int i = 0; i < f->num_regions; i++) {
         const DS9Region *r = &f->regions[i];
-        char a[64], bb[64], size[128];
+        char a[64], bb[64], size[128], lbl[80];
         double lon, lat;
+        region_label(f, r, lbl, sizeof(lbl));
         region_world(&f->img, r, a, sizeof(a), bb, sizeof(bb), &lon, &lat);
         fmt_region_size(&f->img, r, size, sizeof(size));
         g_string_append_printf(s, "%s\t%s\t%.7f\t%.7f\t%s\t%s\t%s\t%.4g\t%ld\t%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t%.6g\t%.6g\n",
-                               r->name, r->role == ROLE_BACKGROUND ? "bkg" : "src", lon, lat, a, bb, size,
+                               lbl, r->role == ROLE_BACKGROUND ? "bkg" : "src", lon, lat, a, bb, size,
                                region_area_pix(r) / ppb, r->npix, r->valid ? r->flux_mjy : NAN,
                                r->valid ? r->flux_err_mjy : NAN, r->st_mean * sc, r->st_median * sc,
                                r->st_std * sc, r->st_var * sc * sc, r->st_min * sc, r->st_max * sc);

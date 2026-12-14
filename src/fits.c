@@ -60,7 +60,80 @@ static bool rgb_key_dbl(fitsfile *fptr, const char *stem, int c, double *v) {
     return false;
 }
 
+/* The first plane of an image HDU (blanks as NaN; malloc'd, NULL on failure) */
+float *fits_read_first_plane(const FITSImage *img, char *err, size_t n) {
+    size_t npix = (size_t)img->width * (size_t)img->height;
+    float *buf = malloc(npix * sizeof(float));
+    if (!buf) { snprintf(err, n, "Not enough memory for %ld × %ld pixels.", img->width, img->height); return NULL; }
+    fitsfile *fp = NULL;
+    int st = 0, type = 0, anynul = 0;
+    long fpixel[MAX_NAXIS];
+    for (int a = 0; a < MAX_NAXIS; a++) fpixel[a] = 1;
+    float nanv = NAN;
+    g_mutex_lock(&g_fits_lock);
+    if (!fits_open_file(&fp, img->filepath, READONLY, &st)) {
+        fits_movabs_hdu(fp, img->image_hdu > 0 ? img->image_hdu : 1, &type, &st);
+        fits_read_pix(fp, TFLOAT, fpixel, (LONGLONG)npix, &nanv, buf, &anynul, &st);
+    }
+    char msg[FLEN_STATUS] = "";
+    if (st) fits_get_errstatus(st, msg);
+    int s2 = 0;
+    if (fp) fits_close_file(fp, &s2);
+    g_mutex_unlock(&g_fits_lock);
+    if (st) { snprintf(err, n, "Cannot read the image: %s", msg); free(buf); return NULL; }
+    return buf;
+}
+
+/* "file.fits", or "file.fits [SCI]" / "file.fits [HDU 3]" for an extension (g_free it) */
+char *image_display_name(const FITSImage *im) {
+    char *bn = g_path_get_basename(im->filepath);
+    if (im->image_hdu <= 1) return bn;
+    char *s = im->extname[0] ? g_strdup_printf("%s [%s]", bn, im->extname) : g_strdup_printf("%s [HDU %d]", bn, im->image_hdu);
+    g_free(bn);
+    return s;
+}
+
+/* Image HDUs with at least two axes (compressed images count as images) */
+int fits_image_hdus(const char *path, FitsHduInfo *out, int max) {
+    fitsfile *fp = NULL;
+    int st = 0, nh = 0, n = 0;
+    g_mutex_lock(&g_fits_lock);
+    if (!fits_open_file(&fp, path, READONLY, &st)) {
+        fits_get_num_hdus(fp, &nh, &st);
+        for (int h = 1; h <= nh && n < max; h++) {
+            int type = 0, naxis = 0, bitpix = 0, s2 = 0;
+            long ax[MAX_NAXIS] = {0};
+            if (fits_movabs_hdu(fp, h, &type, &s2) || type != IMAGE_HDU) continue;
+            fits_get_img_dim(fp, &naxis, &s2);
+            if (naxis < 2 || naxis > MAX_NAXIS) continue;
+            fits_get_img_size(fp, MAX_NAXIS, ax, &s2);
+            fits_get_img_type(fp, &bitpix, &s2);
+            if (s2 || ax[0] <= 0 || ax[1] <= 0) continue;
+            FitsHduInfo *o = &out[n++];
+            memset(o, 0, sizeof *o);
+            o->hdu = h;
+            o->naxis = naxis;
+            o->bitpix = bitpix;
+            for (int a = 0; a < naxis && a < 4; a++) o->naxes[a] = ax[a];
+            s2 = 0;
+            if (fits_read_key_str(fp, "EXTNAME", o->extname, NULL, &s2)) o->extname[0] = 0;
+            s2 = 0;
+            if (fits_read_key(fp, TINT, "EXTVER", &o->extver, NULL, &s2)) o->extver = 0;
+            s2 = 0;
+            o->compressed = fits_is_compressed_image(fp, &s2) == 1;
+        }
+        int s3 = 0;
+        fits_close_file(fp, &s3);
+    }
+    g_mutex_unlock(&g_fits_lock);
+    return n;
+}
+
 bool read_fits_header(const char *filepath, FITSImage *img, char *err_buf, size_t err_len) {
+    return read_fits_header_hdu(filepath, 0, img, err_buf, err_len);
+}
+
+bool read_fits_header_hdu(const char *filepath, int want_hdu, FITSImage *img, char *err_buf, size_t err_len) {
     memset(img, 0, sizeof(*img));
     img->cube_axis = -1;
     fitsfile *fptr = NULL;
@@ -75,12 +148,14 @@ bool read_fits_header(const char *filepath, FITSImage *img, char *err_buf, size_
         goto done;
     }
 
-    int num_hdus = 0;
+    int num_hdus = 0, first = 1;
     fits_get_num_hdus(fptr, &num_hdus, &status);
+    fits_get_hdu_num(fptr, &first);      /* "file.fits[2]" opens at HDU 2 */
+    if (want_hdu > 0) first = want_hdu;
     int target_hdu = -1, naxis = 0, bitpix = 0;
     long naxes[MAX_NAXIS] = {0};
 
-    for (int h = 1; h <= num_hdus; h++) {
+    for (int h = first; h <= (want_hdu > 0 ? want_hdu : num_hdus); h++) {
         int hdutype = 0;
         status = 0;
         if (fits_movabs_hdu(fptr, h, &hdutype, &status)) continue;
@@ -93,8 +168,13 @@ bool read_fits_header(const char *filepath, FITSImage *img, char *err_buf, size_
     }
     status = 0;
     if (target_hdu < 0) {
-        snprintf(err_buf, err_len, "No 2D+ image HDU found in FITS file.");
+        if (want_hdu > 0) snprintf(err_buf, err_len, "HDU %d is not an image with two or more axes.", want_hdu);
+        else snprintf(err_buf, err_len, "No 2D+ image HDU found in FITS file.");
         goto done;
+    }
+    {
+        int s2 = 0;
+        if (fits_read_key_str(fptr, "EXTNAME", img->extname, NULL, &s2)) img->extname[0] = 0;
     }
 
     img->width = naxes[0];
@@ -105,7 +185,8 @@ bool read_fits_header(const char *filepath, FITSImage *img, char *err_buf, size_
     snprintf(img->filepath, sizeof(img->filepath), "%s", filepath);
 
     /* Header text (80-char cards → newline separated) */
-    char *hdr_str = NULL;
+    char *hdr_str = NULL, *hdr_cards = NULL;
+    int hdr_ncards = 0;
     int nkeys = 0;
     fits_hdr2str(fptr, 0, NULL, 0, &hdr_str, &nkeys, &status);
     status = 0;
@@ -120,6 +201,8 @@ bool read_fits_header(const char *filepath, FITSImage *img, char *err_buf, size_
             img->header_text[ncards * 81] = '\0';
         }
         parse_aips_beam(hdr_str, ncards, img);
+        hdr_cards = g_strndup(hdr_str, ncards * 80);
+        hdr_ncards = (int)ncards;
         fits_free_memory(hdr_str, &status);
         status = 0;
     }
@@ -127,65 +210,29 @@ bool read_fits_header(const char *filepath, FITSImage *img, char *err_buf, size_
     /* Radio calibration keywords */
     char sval[FLEN_VALUE];
     if (key_str(fptr, "BUNIT", sval) && sval[0]) snprintf(img->bunit, sizeof(img->bunit), "%.63s", sval);
-    else snprintf(img->bunit, sizeof(img->bunit), "Jy/beam");
+    else img->bunit[0] = 0;              /* no unit: no flux densities (nothing is assumed) */
+    if (img->bmaj_arcsec > 0) img->hdr_beam_src = BEAM_HISTORY;
 
     double bmaj = 0, bmin = 0, bpa = 0;
-    if (key_dbl(fptr, "BMAJ", &bmaj) && key_dbl(fptr, "BMIN", &bmin)) {
+    if (key_dbl(fptr, "BMAJ", &bmaj) && key_dbl(fptr, "BMIN", &bmin) && bmaj > 0 && bmin > 0) {
         img->bmaj_arcsec = bmaj * 3600.0;
         img->bmin_arcsec = bmin * 3600.0;
-        if (key_dbl(fptr, "BPA", &bpa)) img->bpa_deg = bpa;
+        img->bpa_deg = key_dbl(fptr, "BPA", &bpa) ? bpa : 0.0;
+        img->hdr_beam_src = BEAM_HEADER;
     }
+    img->hdr_bmaj = img->bmaj_arcsec;
+    img->hdr_bmin = img->bmin_arcsec;
+    img->hdr_bpa = img->bpa_deg;
+    img->beam_src = img->hdr_beam_src;
 
-    /* Celestial WCS: CD matrix, or CDELT with PC matrix, or CDELT + CROTA2 */
-    char ctype1[FLEN_VALUE] = {0}, ctype2[FLEN_VALUE] = {0};
-    if (key_str(fptr, "CTYPE1", ctype1) && key_str(fptr, "CTYPE2", ctype2) &&
-        (strncmp(ctype1, "RA", 2) == 0 || strncmp(ctype1, "GLON", 4) == 0)) {
-        img->has_wcs = true;
-        img->is_galactic = strncmp(ctype1, "GLON", 4) == 0;
-        /* NCP is SIN with a tiny extra term; treated as SIN here */
-        img->is_sin_proj = strstr(ctype1, "-SIN") || strstr(ctype1, "-NCP");
-        img->crpix1 = img->crpix2 = 1.0;
-        key_dbl(fptr, "CRVAL1", &img->crval1);
-        key_dbl(fptr, "CRVAL2", &img->crval2);
-        key_dbl(fptr, "CRPIX1", &img->crpix1);
-        key_dbl(fptr, "CRPIX2", &img->crpix2);
-
-        double cd11 = 0;
-        if (key_dbl(fptr, "CD1_1", &cd11)) {
-            img->cd11 = cd11;
-            key_dbl(fptr, "CD1_2", &img->cd12);
-            key_dbl(fptr, "CD2_1", &img->cd21);
-            key_dbl(fptr, "CD2_2", &img->cd22);
-        } else {
-            double cdelt1 = 0, cdelt2 = 0, crota2 = 0;
-            key_dbl(fptr, "CDELT1", &cdelt1);
-            key_dbl(fptr, "CDELT2", &cdelt2);
-            double pc11 = 1, pc12 = 0, pc21 = 0, pc22 = 1;
-            if (key_dbl(fptr, "PC1_1", &pc11)) {
-                key_dbl(fptr, "PC1_2", &pc12);
-                key_dbl(fptr, "PC2_1", &pc21);
-                key_dbl(fptr, "PC2_2", &pc22);
-                img->cd11 = cdelt1 * pc11;
-                img->cd12 = cdelt1 * pc12;
-                img->cd21 = cdelt2 * pc21;
-                img->cd22 = cdelt2 * pc22;
-            } else {
-                key_dbl(fptr, "CROTA2", &crota2);
-                double rad = crota2 * (M_PI / 180.0);
-                img->cd11 = cdelt1 * cos(rad);
-                img->cd12 = -cdelt2 * sin(rad);
-                img->cd21 = cdelt1 * sin(rad);
-                img->cd22 = cdelt2 * cos(rad);
-            }
-        }
-        if (fabs(img->cd11 * img->cd22 - img->cd12 * img->cd21) < 1e-30) img->has_wcs = false;
-    }
+    /* Celestial WCS: built-in TAN/SIN, or WCSLIB for other projections and distortions */
+    if (hdr_cards) wcs_from_header(img, hdr_cards, hdr_ncards, naxes, naxis);
 
     /* Cube axis: first axis >= 3 with length > 1 that is not STOKES
      * (handles both FREQ/STOKES and STOKES/FREQ orderings). */
     int stokes_axis = -1;
+    img->stokes_axis = -1;
     for (int a = 2; a < naxis; a++) {
-        if (naxes[a] <= 1) continue;
         char key[24], ct[FLEN_VALUE] = {0};
         snprintf(key, sizeof(key), "CTYPE%d", a + 1);
         key_str(fptr, key, ct);
@@ -193,10 +240,23 @@ bool read_fits_header(const char *filepath, FITSImage *img, char *err_buf, size_
             if (stokes_axis < 0) stokes_axis = a;
             continue;
         }
+        if (naxes[a] <= 1 || img->cube_axis >= 0) continue;
         img->cube_axis = a;
-        break;
     }
-    if (img->cube_axis < 0) img->cube_axis = stokes_axis;
+    if (stokes_axis >= 0) {              /* Stokes parameter of each plane along the axis */
+        double crval = 1, cdelt = 1, crpix = 1;
+        char key[24];
+        snprintf(key, sizeof key, "CRVAL%d", stokes_axis + 1);
+        key_dbl(fptr, key, &crval);
+        snprintf(key, sizeof key, "CDELT%d", stokes_axis + 1);
+        key_dbl(fptr, key, &cdelt);
+        snprintf(key, sizeof key, "CRPIX%d", stokes_axis + 1);
+        key_dbl(fptr, key, &crpix);
+        img->stokes_axis = stokes_axis;
+        img->nstokes = (int)MIN(naxes[stokes_axis], 16);
+        for (int i = 0; i < img->nstokes; i++) img->stokes_code[i] = (int)lround(crval + (i + 1 - crpix) * cdelt);
+    }
+    if (img->cube_axis < 0 && stokes_axis >= 0 && naxes[stokes_axis] > 1) img->cube_axis = stokes_axis;
     img->nslices = img->cube_axis >= 0 ? naxes[img->cube_axis] : 1;
 
     if (img->cube_axis >= 0) {
@@ -247,7 +307,14 @@ bool read_fits_header(const char *filepath, FITSImage *img, char *err_buf, size_
             }
         }
     }
+    read_beams_table(fptr, img);         /* CASA per-channel beams */
+    if (img->beam_tab && !img->is_rgb) {
+        const float *t = img->beam_tab;   /* until a plane is shown: channel 0 */
+        img->bmaj_arcsec = t[0]; img->bmin_arcsec = t[1]; img->bpa_deg = t[2];
+        img->beam_src = BEAM_TABLE;
+    }
     ok = true;
+    g_free(hdr_cards);
 
 done:
     status = 0;

@@ -19,10 +19,6 @@ bool point_in_region(const DS9Region *reg, double x, double y);
 bool region_bbox(const DS9Region *reg, long w, long h,
         long *x0, long *x1, long *y0, long *y1);
 
-double get_pixels_per_beam(const Frame *f);
-
-double unit_to_mjy_factor(const FITSImage *img);
-
 void fmt_noise(double value, const FITSImage *img, char *buf, size_t n);
 
 /* Sample statistics (std/var with ddof = 1, like CASA imstat); reorders v[] */

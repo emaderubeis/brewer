@@ -106,33 +106,20 @@ bool region_bbox(const DS9Region *reg, long w, long h,
     return *x0 <= *x1 && *y0 <= *y1;
 }
 
-double get_pixels_per_beam(const Frame *f) {
-    char lower_unit[64];
-    str_lower(f->img.bunit, lower_unit, sizeof(lower_unit));
-    if (strstr(lower_unit, "/pix")) return 1.0;
-    double bmaj = f->img.bmaj_arcsec, bmin = f->img.bmin_arcsec;
-    if (bmaj <= 0.0 || bmin <= 0.0 || !f->img.has_wcs) return 1.0;
-    double omega_beam = (M_PI * bmaj * bmin) / (4.0 * M_LN2);
-    double ps = pixel_scale_arcsec(&f->img);
-    double omega_pix = ps * ps;
-    return omega_pix > 0.0 ? (omega_beam / omega_pix) : 1.0;
-}
-
-double unit_to_mjy_factor(const FITSImage *img) {
-    char lower[64];
-    str_lower(img->bunit, lower, sizeof(lower));
-    if (strstr(lower, "ujy") || strstr(lower, "\xc2\xb5jy")) return 1e-3;
-    if (strstr(lower, "mjy")) return 1.0;
-    return 1e3; /* Jy/beam -> mJy/beam */
-}
-
 void fmt_noise(double value, const FITSImage *img, char *buf, size_t n) {
-    char lower[64];
-    str_lower(img->bunit, lower, sizeof(lower));
-    if (!strstr(lower, "jy")) { snprintf(buf, n, "%.4g %.40s", value, img->bunit); return; }   /* K, ADU, … */
-    double mjy = value * unit_to_mjy_factor(img);
-    if (mjy > 0.0 && mjy < 1.0) snprintf(buf, n, "%.2f µJy/beam", mjy * 1000.0);
-    else snprintf(buf, n, "%.4g mJy/beam", mjy);
+    char suffix[48] = "";
+    double f;
+    int per;
+    if (!unit_in_mjy(img)) {                                           /* K, ADU, MJy/sr, … */
+        snprintf(buf, n, "%.4g%s%.40s", value, img->bunit[0] ? " " : "", img->bunit);
+        return;
+    }
+    unit_parse(img->bunit, &f, &per, suffix, sizeof suffix);
+    const char *pu = per == PER_BEAM ? "/beam" : per == PER_PIXEL ? "/pixel" : per == PER_SR ? "/sr" :
+                     per == PER_ARCSEC2 ? "/arcsec²" : "";
+    double mjy = value * f;
+    if (mjy > 0.0 && mjy < 1.0) snprintf(buf, n, "%.2f µJy%s%s", mjy * 1000.0, pu, suffix);
+    else snprintf(buf, n, "%.4g mJy%s%s", mjy, pu, suffix);
 }
 
 /* ---- region statistics helpers ---- */
@@ -294,7 +281,7 @@ void stat_unit(const FITSImage *im, double *scale, char *label, size_t n) {
     char lower[64];
     str_lower(im->bunit, lower, sizeof(lower));
     char *p = strstr(lower, "jy");
-    if (!p) { *scale = 1.0; snprintf(label, n, "%s", im->bunit); return; }
+    if (!p || !unit_in_mjy(im)) { *scale = 1.0; snprintf(label, n, "%s", im->bunit); return; }
     *scale = unit_to_mjy_factor(im);
     snprintf(label, n, "mJy%s", im->bunit + (p - lower) + 2);
 }
@@ -304,14 +291,18 @@ void recalc_fluxes(Frame *f) {
     if (!f->data) return;
     bool is_cur = (f == app->cur);
 
-    double ppb = get_pixels_per_beam(f);
+    FluxUnits fu;
+    flux_units(f, &fu);
+    double ppb = fu.ppb, npb = fu.npb;
     char buf[160];
     if (is_cur) {
-        snprintf(buf, sizeof(buf), "%.2f", ppb);
+        if (isfinite(npb)) snprintf(buf, sizeof(buf), "%.2f", npb);
+        else snprintf(buf, sizeof(buf), "— (no beam)");
         gtk_label_set_text(GTK_LABEL(app->inf_ppb), buf);
+        update_reg_footnote(app);
     }
 
-    double to_mjy = unit_to_mjy_factor(&f->img);
+    double to_mjy = fu.to_mjy;
     long w = f->img.width, h = f->img.height;
     const float *data = f->data;
 
@@ -414,12 +405,19 @@ void recalc_fluxes(Frame *f) {
 
         reg->valid = has_valid;
         if (has_valid) {
-            reg->n_beams = eff_pixels / ppb;
+            reg->n_beams = eff_pixels / npb;
+            reg->peak_mjy_bm = peak_val * (unit_in_mjy(&f->img) ? to_mjy : 1.0);   /* in the statistics unit */
+            if (!fu.ok) {
+                reg->flux_mjy = reg->flux_err_stat_mjy = reg->flux_err_cal_mjy = reg->flux_err_mjy = NAN;
+                continue;
+            }
             reg->flux_mjy = (weighted_sum / ppb) * to_mjy;
-            reg->flux_err_stat_mjy = (bg_rms * sqrt(fmax(0.0, reg->n_beams))) * to_mjy;
+            /* σ_S = σ/ppb × √(N_pix × N_corr), N_corr = beam area in pixels (1 if no beam):
+             * for Jy/beam this is σ √N_beams */
+            if (fu.per == PER_BEAM) reg->flux_err_stat_mjy = (bg_rms * sqrt(fmax(0.0, reg->n_beams))) * to_mjy;
+            else reg->flux_err_stat_mjy = bg_rms / ppb * sqrt(fmax(0.0, eff_pixels * (isfinite(npb) ? npb : 1.0))) * to_mjy;
             reg->flux_err_cal_mjy = app->cal_frac * fabs(reg->flux_mjy);
             reg->flux_err_mjy = hypot(reg->flux_err_stat_mjy, reg->flux_err_cal_mjy);
-            reg->peak_mjy_bm = peak_val * to_mjy;
         }
     }
 

@@ -18,7 +18,7 @@ void rebuild_frame_buttons(AppState *app) {
         GtkWidget *b = gtk_toggle_button_new_with_label(lbl);
         if (first) gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(b), GTK_TOGGLE_BUTTON(first));
         else first = b;
-        char *bname = f->img.width > 0 ? g_path_get_basename(f->img.filepath) : g_strdup("(empty)");
+        char *bname = f->img.width > 0 ? image_display_name(&f->img) : g_strdup("(empty)");
         char tip[400];
         snprintf(tip, sizeof(tip), "Frame %d: %s", i + 1, bname);
         g_free(bname);
@@ -38,7 +38,7 @@ void rebuild_contour_src_model(AppState *app) {
     items[0] = g_strdup("This frame");
     for (int i = 0; i < app->nframes; i++) {
         Frame *f = &app->frames[app->order[i]];
-        char *bname = f->img.width > 0 ? g_path_get_basename(f->img.filepath) : g_strdup("empty");
+        char *bname = f->img.width > 0 ? image_display_name(&f->img) : g_strdup("empty");
         items[i + 1] = g_strdup_printf("Frame %d · %s", i + 1, bname);
         g_free(bname);
     }
@@ -68,13 +68,20 @@ void frame_free_data(Frame *f) {
     cache_clear(f);
     g_free(f->pending);
     f->pending = NULL;
-    free(f->img.header_text);
+    image_free(&f->img);
     memset(&f->img, 0, sizeof(f->img));
+    f->man_bmaj = f->man_bmin = f->man_bpa = 0;
+    f->stokes = 0;
+    g_atomic_int_set(&f->atomic_stokes, 0);
     f->data = NULL;
     f->stats = NULL;
     f->shown_slice = f->want_slice = -1;
     clear_regions(f);
+    regions_history_clear(f);
+    vectors_free(f);
+    catalogs_clear(f);
     contour_cache_free(&f->cc);
+    catwin_refresh(f->app);
 }
 
 Frame *frame_new(AppState *app) {
@@ -207,6 +214,18 @@ void frame_ui_sync(AppState *app) {
 
     bool cube = frame_loaded(f) && f->img.nslices > 1 && !f->img.is_rgb;
     gtk_widget_set_visible(app->cube_bar, cube);
+    bool stk = cube && f->img.stokes_axis >= 0 && f->img.stokes_axis != f->img.cube_axis && f->img.nstokes > 1;
+    gtk_widget_set_visible(app->stokes_box, stk);
+    if (stk) {
+        const char *names[17];
+        char buf[16][16];
+        for (int i = 0; i < f->img.nstokes; i++) names[i] = stokes_name(f->img.stokes_code[i], buf[i], sizeof buf[i]);
+        names[f->img.nstokes] = NULL;
+        GtkStringList *sl = gtk_string_list_new(names);
+        gtk_drop_down_set_model(GTK_DROP_DOWN(app->stokes_dd), G_LIST_MODEL(sl));
+        g_object_unref(sl);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(app->stokes_dd), (guint)f->stokes);
+    }
     gtk_adjustment_configure(app->slice_adj, (double)(f->want_slice >= 0 ? f->want_slice + 1 : 1),
                              1.0, (double)(cube ? f->img.nslices : 1), 1.0, 10.0, 0.0);
 
@@ -228,6 +247,8 @@ void frame_ui_sync(AppState *app) {
     }
     contour_ui_sync(app);
     region_style_ui_sync(app);
+    undo_ui_sync(app);
+    vectors_ui_sync(app);
     rgb_ui_sync(app);
 
     for (GtkWidget *b = gtk_widget_get_first_child(app->frame_btn_box); b; b = gtk_widget_get_next_sibling(b))
@@ -242,7 +263,7 @@ void frame_ui_sync(AppState *app) {
     update_zoom_label(app);
 
     char title[512];
-    char *bname = frame_loaded(f) ? g_path_get_basename(f->img.filepath) : NULL;
+    char *bname = frame_loaded(f) ? image_display_name(&f->img) : NULL;
     if (app->nframes > 1)
         snprintf(title, sizeof(title), "Brewer — %s  [frame %d/%d]", bname ? bname : "empty",
                  frame_number(app, f), app->nframes);
@@ -261,6 +282,7 @@ void set_current_frame(AppState *app, Frame *f) {
     app->is_panning = app->is_scaling = app->is_moving = false;
     app->cur = f;
     frame_ui_sync(app);
+    catwin_refresh(app);
     if (!tiled(app)) relayout_frames(app);
     else redraw_all(app);
 }

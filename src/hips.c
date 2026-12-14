@@ -665,29 +665,12 @@ static bool hips_write_fits(HipsJob *j, const float *img) {
     long ax[3] = {o->width, o->height, 3};
     fits_create_file(&fp, fn, &st);
     fits_create_img(fp, FLOAT_IMG, j->rgb ? 3 : 2, ax, &st);
-    const char *proj = o->is_sin_proj ? "SIN" : "TAN";
-    char c1[16], c2[16];
-    snprintf(c1, sizeof(c1), "%s-%s", o->is_galactic ? "GLON" : "RA--", proj);
-    snprintf(c2, sizeof(c2), "%s-%s", o->is_galactic ? "GLAT" : "DEC-", proj);
     double v;
-    fits_update_key(fp, TSTRING, "CTYPE1", c1, NULL, &st);
-    fits_update_key(fp, TSTRING, "CTYPE2", c2, NULL, &st);
-    v = o->crval1; fits_update_key(fp, TDOUBLE, "CRVAL1", &v, NULL, &st);
-    v = o->crval2; fits_update_key(fp, TDOUBLE, "CRVAL2", &v, NULL, &st);
-    v = o->crpix1; fits_update_key(fp, TDOUBLE, "CRPIX1", &v, NULL, &st);
-    v = o->crpix2; fits_update_key(fp, TDOUBLE, "CRPIX2", &v, NULL, &st);
-    v = o->cd11; fits_update_key(fp, TDOUBLE, "CD1_1", &v, NULL, &st);
-    v = o->cd12; fits_update_key(fp, TDOUBLE, "CD1_2", &v, NULL, &st);
-    v = o->cd21; fits_update_key(fp, TDOUBLE, "CD2_1", &v, NULL, &st);
-    v = o->cd22; fits_update_key(fp, TDOUBLE, "CD2_2", &v, NULL, &st);
-    if (!o->is_galactic) {
-        fits_update_key(fp, TSTRING, "RADESYS", "ICRS", NULL, &st);
-        v = 2000.0; fits_update_key(fp, TDOUBLE, "EQUINOX", &v, NULL, &st);
-    }
+    wcs_write_keys(fp, o, &st);
     const char *unit = j->unit[0] ? j->unit : j->tile_unit[0] ? j->tile_unit : strcmp(j->ext, "fits") ? "ADU" : "";
     if (unit[0]) fits_update_key(fp, TSTRING, "BUNIT", (char *)unit,
                                  strcmp(j->ext, "fits") ? "8-bit display value of PNG/JPEG tiles" : NULL, &st);
-    else fits_write_comment(fp, "The HiPS tiles give no BUNIT (Brewer then assumes Jy/beam)", &st);
+    else fits_write_comment(fp, "The HiPS tiles give no BUNIT: no flux densities can be computed", &st);
     if (j->bmaj > 0) {
         v = j->bmaj / 3600.0; fits_update_key(fp, TDOUBLE, "BMAJ", &v, "deg (Brewer HiPS beam)", &st);
         v = (j->bmin > 0 ? j->bmin : j->bmaj) / 3600.0; fits_update_key(fp, TDOUBLE, "BMIN", &v, "deg", &st);
@@ -902,6 +885,7 @@ out:
 
 void hips_job_free(HipsJob *j) {
     if (!j) return;
+    wcs_unref(&j->out);
     g_strfreev(j->urls);
     g_free(j->id); g_free(j->title);
     g_free(j);
@@ -931,16 +915,9 @@ bool hips_grid(const Frame *f, bool whole, FITSImage *o, int *bin) {
     int d = (int)ceil(fmax(nx, ny) / HIPS_MAX_SIDE);
     if (d < 1) d = 1;
     memset(o, 0, sizeof(*o));
-    o->has_wcs = true;
-    o->is_sin_proj = f->img.is_sin_proj;
-    o->is_galactic = f->img.is_galactic;
-    o->crval1 = f->img.crval1;
-    o->crval2 = f->img.crval2;
-    o->cd11 = f->img.cd11 * d; o->cd12 = f->img.cd12 * d;
-    o->cd21 = f->img.cd21 * d; o->cd22 = f->img.cd22 * d;
-    /* output pixel i (0-based) is centred on source pixel x0 + d*i + (d-1)/2 */
-    o->crpix1 = (f->img.crpix1 - 1.0 - x0 - (d - 1) * 0.5) / d + 1.0;
-    o->crpix2 = (f->img.crpix2 - 1.0 - y0 - (d - 1) * 0.5) / d + 1.0;
+    /* output pixel i (0-based) is centred on source pixel x0 + d*i + (d-1)/2; o holds a
+     * reference to a WCSLIB transformation: release it with wcs_unref */
+    wcs_derive(&f->img, o, x0, y0, d);
     o->width = (long)ceil(nx / d);
     o->height = (long)ceil(ny / d);
     o->nslices = 1;

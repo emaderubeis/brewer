@@ -14,6 +14,7 @@ void sync_range_entries(Frame *f);
 void update_contour_label(AppState *app);
 
 void update_reg_footnote(AppState *app);
+void update_beam_info(AppState *app);   /* beam row of the Image panel */
 
 extern const RegCol kRegCols[N_REG_COLS];
 

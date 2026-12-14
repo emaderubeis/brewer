@@ -92,7 +92,7 @@ void lprof_refresh(AppState *app) {
                      (int)gtk_drop_down_get_selected(GTK_DROP_DOWN(p->acc_dd)),
                      (int)gtk_drop_down_get_selected(GTK_DROP_DOWN(p->interp_dd)));
         p->have = true;
-        snprintf(p->reg_name, sizeof(p->reg_name), "%s", r->name);
+        region_label(f, r, p->reg_name, sizeof(p->reg_name));
         snprintf(p->file, sizeof(p->file), "%s", f->img.filepath);
         stat_unit(&f->img, &p->ysc, p->unit, sizeof(p->unit));
         double ps = f->img.has_wcs ? pixel_scale_arcsec(&f->img) : 0;
@@ -109,7 +109,7 @@ void lprof_refresh(AppState *app) {
             snprintf(p->chan, sizeof(p->chan), "%s channel", kRgbNames[f->shown_slice]);
         }
         char title[120];
-        snprintf(title, sizeof(title), "Line profile · %s", r->name);
+        snprintf(title, sizeof(title), "Line profile · %s", p->reg_name);
         gtk_window_set_title(GTK_WINDOW(p->win), title);
     }
     if (p->hover >= p->n || !p->have) p->hover = -1;
@@ -313,7 +313,9 @@ static bool lprof_csv_cb(void *p, const char *path) { return lprof_write_csv(p, 
 static void lprof_save_dialog(LineWin *p, const char *ext) {
     if (!p->have) return;
     char name[200];
-    snprintf(name, sizeof(name), "%s_profile.%s", p->reg_name, ext);
+    char stem[80];
+    region_file_stem(p->reg_name, stem, sizeof(stem));
+    snprintf(name, sizeof(name), "%s_profile.%s", stem, ext);
     plot_save_dialog(p->win, p->status, !strcmp(ext, "csv") ? "Save line profile data (CSV)" : "Save line profile plot (PDF or PNG)",
                      name, p->file, lprof_draw_print, lprof_csv_cb, p);
 }

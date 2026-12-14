@@ -50,3 +50,9 @@ void on_reg_dash_changed(GObject *o, GParamSpec *ps, gpointer u);
 void on_reg_style_reset(GtkButton *b, gpointer u);
 
 void on_reg_style_all(GtkButton *b, gpointer u);
+
+/* "#rrggbb" */
+void fmt_hex_color(double r, double g, double b, char *buf, size_t n);
+
+/* DS9 colour: a name (red, green, cyan, …) or #rrggbb */
+bool parse_ds9_color(const char *s, double *r, double *g, double *b);

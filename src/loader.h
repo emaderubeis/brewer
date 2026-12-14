@@ -19,3 +19,6 @@ void apply_interval(Frame *f);
 void update_cube_labels(Frame *f);
 
 void request_slice(Frame *f, long slice);
+/* Show Stokes plane s (index along the Stokes axis) when the Stokes axis is not the channel axis */
+void frame_set_stokes(Frame *f, int s);
+const char *stokes_name(int code, char *buf, size_t n);   /* "I", "Q", "RR", … */

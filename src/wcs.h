@@ -21,3 +21,25 @@ void format_sexagesimal(double ra_deg, double dec_deg,
 double pixel_scale_arcsec(const FITSImage *img);
 
 void format_spectral(const FITSImage *img, long slice, char *buf, size_t n);
+
+/* Celestial WCS from the header cards (80 chars each): built-in TAN/SIN, or WCSLIB */
+void wcs_from_header(FITSImage *img, const char *hdr, int ncards, const long *naxes, int naxis);
+
+/* WCSLIB transformations are shared between an image and the grids derived from it */
+void wcs_ref(FITSImage *img);
+void wcs_unref(FITSImage *img);
+
+/* Grid derived from src: pixel p ↔ src pixel x0 + d·p + (d−1)/2 */
+void wcs_derive(const FITSImage *src, FITSImage *o, double x0, double y0, int d);
+
+/* Pixel-space unit vector of position angle pa_deg (north through east, image's own frame) */
+bool wcs_pa_direction(const FITSImage *im, double px, double py, double pa_deg, double *dx, double *dy);
+
+/* Do two images have the same celestial pixel grid? */
+bool wcs_same_grid(const FITSImage *a, const FITSImage *b);
+
+/* Write the celestial WCS keywords of a 2-axis grid */
+void wcs_write_keys(fitsfile *fp, const FITSImage *o, int *st);
+
+/* "FK4 B1950", "ICRS", … */
+const char *sky_frame_name(const FITSImage *img, char *buf, size_t n);

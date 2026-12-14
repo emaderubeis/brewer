@@ -45,13 +45,13 @@ int contour_level_dash(const Frame *t, double level) {
     return d;
 }
 
-static void fmt_hex_color(double r, double g, double b, char *buf, size_t n) {
+void fmt_hex_color(double r, double g, double b, char *buf, size_t n) {
     snprintf(buf, n, "#%02x%02x%02x", (int)lround(fmin(1, fmax(0, r)) * 255),
              (int)lround(fmin(1, fmax(0, g)) * 255), (int)lround(fmin(1, fmax(0, b)) * 255));
 }
 
 /* DS9 colour names and #rrggbb */
-static bool parse_ds9_color(const char *s, double *r, double *g, double *b) {
+bool parse_ds9_color(const char *s, double *r, double *g, double *b) {
     static const struct { const char *n; double r, g, b; } names[] = {
         {"white", 1, 1, 1}, {"black", 0, 0, 0}, {"red", 1, 0, 0}, {"green", 0, 1, 0}, {"blue", 0, 0, 1},
         {"cyan", 0, 1, 1}, {"magenta", 1, 0, 1}, {"yellow", 1, 1, 0}, {"orange", 1, 0.65, 0},
@@ -243,6 +243,7 @@ static void reg_style_from_widgets(AppState *app, LineStyle *st, int what) {
 static void reg_style_changed(AppState *app, int what) {
     if (app->ui_syncing) return;
     DS9Region *r = selected_reg(app);
+    if (r) regions_checkpoint_kind(app->cur, UNDO_STYLE);
     if (r) reg_style_from_widgets(app, &r->style, what);
     reg_style_from_widgets(app, &app->reg_new_style, what);
     if (app->cur) gtk_widget_queue_draw(app->cur->area);
@@ -256,6 +257,7 @@ void on_reg_style_reset(GtkButton *b, gpointer u) {
     AppState *app = u;
     DS9Region *r = selected_reg(app);
     LineStyle def = {0};
+    if (r) regions_checkpoint(app->cur);
     if (r) r->style = def;
     app->reg_new_style = def;
     region_style_ui_sync(app);
@@ -269,6 +271,7 @@ void on_reg_style_all(GtkButton *b, gpointer u) {
     if (!f) return;
     DS9Region *r = selected_reg(app);
     LineStyle st = r ? r->style : app->reg_new_style;
+    if (f->num_regions) regions_checkpoint(f);
     for (int i = 0; i < f->num_regions; i++) f->regions[i].style = st;
     gtk_widget_queue_draw(f->area);
 }

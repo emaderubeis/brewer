@@ -32,11 +32,7 @@ static bool rgb_resample(const Frame *s, const FITSImage *ref, float *out, char 
     long W = ref->width, H = ref->height;
     if (s->img.width == W && s->img.height == H &&
         (!ref->has_wcs || !si->has_wcs ||
-         (fabs(si->crpix1 - ref->crpix1) < 1e-6 && fabs(si->crpix2 - ref->crpix2) < 1e-6 &&
-          fabs(si->crval1 - ref->crval1) < 1e-9 && fabs(si->crval2 - ref->crval2) < 1e-9 &&
-          fabs(si->cd11 - ref->cd11) < 1e-12 && fabs(si->cd22 - ref->cd22) < 1e-12 &&
-          fabs(si->cd12 - ref->cd12) < 1e-12 && fabs(si->cd21 - ref->cd21) < 1e-12 &&
-          si->is_galactic == ref->is_galactic && si->is_sin_proj == ref->is_sin_proj))) {
+         wcs_same_grid(si, ref))) {
         memcpy(out, s->data, (size_t)W * H * sizeof(float));      /* same grid */
         return true;
     }
@@ -58,27 +54,7 @@ static bool rgb_resample(const Frame *s, const FITSImage *ref, float *out, char 
     return true;
 }
 
-static void fits_write_wcs2(fitsfile *fp, const FITSImage *o, int *st) {
-    const char *proj = o->is_sin_proj ? "SIN" : "TAN";
-    char c1[16], c2[16];
-    snprintf(c1, sizeof(c1), "%s-%s", o->is_galactic ? "GLON" : "RA--", proj);
-    snprintf(c2, sizeof(c2), "%s-%s", o->is_galactic ? "GLAT" : "DEC-", proj);
-    double v;
-    fits_update_key(fp, TSTRING, "CTYPE1", c1, NULL, st);
-    fits_update_key(fp, TSTRING, "CTYPE2", c2, NULL, st);
-    v = o->crval1; fits_update_key(fp, TDOUBLE, "CRVAL1", &v, NULL, st);
-    v = o->crval2; fits_update_key(fp, TDOUBLE, "CRVAL2", &v, NULL, st);
-    v = o->crpix1; fits_update_key(fp, TDOUBLE, "CRPIX1", &v, NULL, st);
-    v = o->crpix2; fits_update_key(fp, TDOUBLE, "CRPIX2", &v, NULL, st);
-    v = o->cd11; fits_update_key(fp, TDOUBLE, "CD1_1", &v, NULL, st);
-    v = o->cd12; fits_update_key(fp, TDOUBLE, "CD1_2", &v, NULL, st);
-    v = o->cd21; fits_update_key(fp, TDOUBLE, "CD2_1", &v, NULL, st);
-    v = o->cd22; fits_update_key(fp, TDOUBLE, "CD2_2", &v, NULL, st);
-    if (!o->is_galactic) {
-        fits_update_key(fp, TSTRING, "RADESYS", "ICRS", NULL, st);
-        v = 2000.0; fits_update_key(fp, TDOUBLE, "EQUINOX", &v, NULL, st);
-    }
-}
+static void fits_write_wcs2(fitsfile *fp, const FITSImage *o, int *st) { wcs_write_keys(fp, o, st); }
 
 /* Per-channel keywords of an RGB cube */
 void fits_write_rgb_keys(fitsfile *fp, const char *names[3], const char *units[3],

@@ -4,6 +4,8 @@
 #include "../src/unity.c"
 #undef main
 #include "reference.h"
+#include "reference_wcs.h"
+#include "reference_pa.h"
 
 static int n_fail = 0, n_ok = 0;
 #define CHECK(cond, ...) do { if (cond) n_ok++; else { n_fail++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -96,6 +98,224 @@ static void test_wcs(const char *dir) {
     }
 }
 
+/* Projections (WCSLIB), distortions and sky frames against astropy; derived grids (HiPS cutouts,
+ * RGB composites) written and read back */
+static void test_wcs_frames(const char *dir) {
+    for (size_t k = 0; k < G_N_ELEMENTS(kRefWcsFrames); k++) {
+        const RefWcs *r = &kRefWcsFrames[k];
+        FITSImage im;
+        memset(&im, 0, sizeof im);
+        im.width = r->naxes[0];
+        im.height = r->naxes[1];
+        wcs_from_header(&im, r->cards, (int)(strlen(r->cards) / 80), r->naxes, r->naxis);
+        CHECK(im.has_wcs, "%s: no WCS (%s)", r->name, im.wcs_note);
+        if (!im.has_wcs) continue;
+        /* Galactic is ICRS-based (Hipparcos matrix): ~25 mas from astropy's FK4-based definition */
+        double tol = im.sky_frame == SKY_GAL ? 50.0 : 0.1, ptol = tol / 3.6e6 / pixel_scale_arcsec(&im) * 3600 + 1e-6;
+        for (int i = 0; i < 4; i++) {
+            const double *p = r->pts[i];
+            double ra = 0, dec = 0, x = 0, y = 0;
+            CHECK(pix_to_icrs(&im, p[0], p[1], &ra, &dec) && sep_mas(ra, dec, p[2], p[3]) < tol,
+                  "%s pixel → sky, point %d: %.4f mas", r->name, i, sep_mas(ra, dec, p[2], p[3]));
+            CHECK(icrs_to_pix(&im, p[2], p[3], &x, &y) && hypot(x - p[0], y - p[1]) < ptol,
+                  "%s sky → pixel, point %d: %g px", r->name, i, hypot(x - p[0], y - p[1]));
+        }
+        /* a 3× binned cutout from (37, 21): written, read back, same sky positions */
+        FITSImage o;
+        memset(&o, 0, sizeof o);
+        wcs_derive(&im, &o, 37, 21, 3);
+        o.width = 40;
+        o.height = 30;
+        char *path = g_build_filename(dir, "derived.fits", NULL), *bang = g_strconcat("!", path, NULL), err[256];
+        fitsfile *fp;
+        int st = 0;
+        long ax[2] = {40, 30};
+        fits_create_file(&fp, bang, &st);
+        fits_create_img(fp, FLOAT_IMG, 2, ax, &st);
+        wcs_write_keys(fp, &o, &st);
+        fits_close_file(fp, &st);
+        FITSImage rd;
+        memset(&rd, 0, sizeof rd);
+        CHECK(st == 0 && read_fits_header(path, &rd, err, sizeof err), "%s: cutout not written", r->name);
+        double worst = 0;
+        for (double P = 0; P < 40; P += 9.7)
+            for (double Q = 0; Q < 30; Q += 7.1) {
+                double a1, b1, a2, b2, a3, b3;
+                if (!pix_to_icrs(&im, 37 + 3 * P + 1, 21 + 3 * Q + 1, &a1, &b1) || !pix_to_icrs(&o, P, Q, &a2, &b2) ||
+                    !pix_to_icrs(&rd, P, Q, &a3, &b3)) { worst = INFINITY; continue; }
+                worst = fmax(worst, fmax(sep_mas(a1, b1, a2, b2), sep_mas(a1, b1, a3, b3)));
+            }
+        CHECK(worst < 0.01, "%s: cutout grid off by %.3g mas", r->name, worst);
+        free(rd.header_text);
+        wcs_unref(&rd);
+        wcs_unref(&o);
+        wcs_unref(&im);
+        g_free(bang);
+        g_free(path);
+    }
+    /* unsupported or broken: no WCS, with a reason */
+    FITSImage im;
+    memset(&im, 0, sizeof im);
+    static const char bad[] = "CTYPE1  = 'RA---XYZ'                                                            "
+                              "CTYPE2  = 'DEC--XYZ'                                                            ";
+    long nax[2] = {10, 10};
+    wcs_from_header(&im, bad, 2, nax, 2);
+    CHECK(!im.has_wcs && im.wcs_note[0], "unknown projection accepted");
+    wcs_unref(&im);
+}
+
+/* BUNIT parsing, flux scaling, CASA per-channel beams */
+static void test_units_beams(const char *dir) {
+    static const struct { const char *u; bool jy; double f; int per; const char *suffix; } U[] = {
+        {"Jy/beam", true, 1e3, PER_BEAM, ""},       {"JY/BEAM", true, 1e3, PER_BEAM, ""},
+        {"mJy/beam", true, 1, PER_BEAM, ""},        {"uJy/beam", true, 1e-3, PER_BEAM, ""},
+        {"\xc2\xb5Jy/beam", true, 1e-3, PER_BEAM, ""}, {"Jy beam-1", true, 1e3, PER_BEAM, ""},
+        {"Jy/beam.km/s", true, 1e3, PER_BEAM, " km/s"}, {"Jy/beam/RMSF", true, 1e3, PER_BEAM, "/RMSF"},
+        {"Jy/pixel", true, 1e3, PER_PIXEL, ""},     {"MJy/sr", true, 1e9, PER_SR, ""},
+        {"Jy/arcsec2", true, 1e3, PER_ARCSEC2, ""}, {"Jy", true, 1e3, PER_NONE, ""},
+        {"K", false, 1, PER_NONE, ""},              {"", false, 1, PER_NONE, ""},
+        {"ADU", false, 1, PER_NONE, ""}};
+    for (size_t i = 0; i < G_N_ELEMENTS(U); i++) {
+        double f;
+        int per;
+        char sfx[48];
+        bool jy = unit_parse(U[i].u, &f, &per, sfx, sizeof sfx);
+        CHECK(jy == U[i].jy && (!jy || (f == U[i].f && per == U[i].per && !strcmp(sfx, U[i].suffix))),
+              "unit '%s': jy %d f %g per %d suffix '%s'", U[i].u, jy, f, per, sfx);
+    }
+    /* flux scaling: 2″ pixels, 10″ × 6″ beam */
+    static Frame fr;
+    memset(&fr, 0, sizeof fr);
+    FITSImage *im = &fr.img;
+    im->has_wcs = true;
+    im->cd11 = -2.0 / 3600; im->cd22 = 2.0 / 3600;
+    FluxUnits fu;
+    snprintf(im->bunit, sizeof im->bunit, "Jy/beam");
+    flux_units(&fr, &fu);
+    CHECK(!fu.ok && strstr(fu.why, "no beam"), "Jy/beam without a beam gives no flux");
+    im->bmaj_arcsec = 10; im->bmin_arcsec = 6;
+    flux_units(&fr, &fu);
+    double npb = M_PI * 10 * 6 / (4 * M_LN2) / 4;
+    CHECK(fu.ok && fabs(fu.ppb - npb) < 1e-9 && fu.to_mjy == 1e3, "Jy/beam: ppb %g (want %g)", fu.ppb, npb);
+    snprintf(im->bunit, sizeof im->bunit, "MJy/sr");
+    flux_units(&fr, &fu);
+    double sr = 4.0 * pow(M_PI / 648000.0, 2);
+    CHECK(fu.ok && fabs(fu.ppb * sr - 1) < 1e-12 && fu.to_mjy == 1e9, "MJy/sr: ppb %g", fu.ppb);
+    snprintf(im->bunit, sizeof im->bunit, "Jy/pixel");
+    im->bmaj_arcsec = 0;
+    flux_units(&fr, &fu);
+    CHECK(fu.ok && fu.ppb == 1 && isnan(fu.npb), "Jy/pixel without a beam");
+    im->bunit[0] = 0;
+    flux_units(&fr, &fu);
+    CHECK(!fu.ok && strstr(fu.why, "BUNIT"), "no BUNIT gives no flux");
+    /* the beam set by hand wins */
+    fr.man_bmaj = 8; fr.man_bmin = 4; fr.man_bpa = 30;
+    double a, b, p;
+    int src;
+    CHECK(beam_of_plane(&fr, 0, &a, &b, &p, &src) && a == 8 && b == 4 && p == 30 && src == BEAM_MANUAL, "manual beam");
+
+    /* CASA cube: 4 channels × 2 polarizations, BEAMS table in arcsec / deg, no BMAJ in the header */
+    char *path = g_build_filename(dir, "beams.fits", NULL), *bang = g_strconcat("!", path, NULL), err[256];
+    fitsfile *fp;
+    int st = 0;
+    long ax[4] = {16, 16, 4, 2};
+    fits_create_file(&fp, bang, &st);
+    fits_create_img(fp, FLOAT_IMG, 4, ax, &st);
+    fits_update_key(fp, TSTRING, "CTYPE1", "RA---SIN", NULL, &st);
+    fits_update_key(fp, TSTRING, "CTYPE2", "DEC--SIN", NULL, &st);
+    fits_update_key(fp, TSTRING, "CTYPE3", "FREQ", NULL, &st);
+    fits_update_key(fp, TSTRING, "CTYPE4", "STOKES", NULL, &st);
+    double cd = 1.0 / 3600, one = 1;
+    fits_update_key(fp, TDOUBLE, "CDELT1", &cd, NULL, &st);
+    fits_update_key(fp, TDOUBLE, "CDELT2", &cd, NULL, &st);
+    fits_update_key(fp, TDOUBLE, "CDELT4", &one, NULL, &st);
+    fits_update_key(fp, TSTRING, "BUNIT", "Jy/beam", NULL, &st);
+    float zero[16 * 16 * 4 * 2] = {0};
+    fits_write_img(fp, TFLOAT, 1, 16 * 16 * 8, zero, &st);
+    char *tt[] = {"BMAJ", "BMIN", "BPA", "CHAN", "POL"}, *tf[] = {"1E", "1E", "1E", "1J", "1J"},
+         *tu[] = {"arcsec", "arcsec", "deg", "", ""};
+    fits_create_tbl(fp, BINARY_TBL, 8, 5, tt, tf, tu, "BEAMS", &st);
+    for (int r = 0; r < 8; r++) {
+        float maj = 5.0f + r, mn = 3.0f + 0.5f * r, pa = 10.0f * r;
+        int ch = r / 2, pol = r % 2;
+        fits_write_col(fp, TFLOAT, 1, r + 1, 1, 1, &maj, &st);
+        fits_write_col(fp, TFLOAT, 2, r + 1, 1, 1, &mn, &st);
+        fits_write_col(fp, TFLOAT, 3, r + 1, 1, 1, &pa, &st);
+        fits_write_col(fp, TINT, 4, r + 1, 1, 1, &ch, &st);
+        fits_write_col(fp, TINT, 5, r + 1, 1, 1, &pol, &st);
+    }
+    fits_close_file(fp, &st);
+    memset(&fr, 0, sizeof fr);
+    CHECK(st == 0 && read_fits_header(path, &fr.img, err, sizeof err), "CASA beams cube: %s", err);
+    CHECK(fr.img.beam_nchan == 4 && fr.img.beam_npol == 2, "BEAMS table %ld × %d", fr.img.beam_nchan, fr.img.beam_npol);
+    CHECK(fr.img.cube_axis == 2 && fr.img.nslices == 4 && fr.img.stokes_axis == 3 && fr.img.nstokes == 2 &&
+          fr.img.stokes_code[0] == 1 && fr.img.stokes_code[1] == 2, "FREQ × STOKES axes: cube %d stokes %d",
+          fr.img.cube_axis, fr.img.stokes_axis);
+    fr.stokes = 1;
+    CHECK(beam_of_plane(&fr, 2, &a, &b, &p, &src) && a == 10 && b == 5.5 && p == 50 && src == BEAM_TABLE,
+          "channel 3, pol 2 beam %g %g %g", a, b, p);
+    image_free(&fr.img);
+    g_free(bang);
+    g_free(path);
+}
+
+/* Vector directions: position angles against astropy; an angle map on another grid */
+static void test_vectors(void) {
+    for (size_t k = 0; k < G_N_ELEMENTS(kRefPa); k++) {
+        const RefPa *r = &kRefPa[k];
+        FITSImage im;
+        memset(&im, 0, sizeof im);
+        long nax[2] = {200, 200};
+        im.width = im.height = 200;
+        wcs_from_header(&im, r->cards, (int)(strlen(r->cards) / 80), nax, 2);
+        double worst = 0;
+        for (int i = 0; i < 6; i++) {
+            const double *p = r->pts[i];
+            double dx = 0, dy = 0;
+            bool ok = wcs_pa_direction(&im, p[0], p[1], p[2], &dx, &dy);
+            double e = ok ? fabs(atan2(dx * p[4] - dy * p[3], dx * p[3] + dy * p[4])) * 180 / M_PI : 999;
+            worst = fmax(worst, e);
+        }
+        CHECK(worst < 1e-4, "%s: PA direction off by %.2g°", r->name, worst);
+        wcs_unref(&im);
+    }
+    /* the angle map on a grid rotated by 30°, shown on a north-up image: PA 0 is vertical,
+     * PA 45 with +90° points to the north-west (up-right on screen, east to the left) */
+    FITSImage a, d;
+    memset(&a, 0, sizeof a);
+    memset(&d, 0, sizeof d);
+    a.width = a.height = d.width = d.height = 64;
+    a.has_wcs = d.has_wcs = true;
+    a.crval1 = d.crval1 = 150; a.crval2 = d.crval2 = 20;
+    a.crpix1 = a.crpix2 = d.crpix1 = d.crpix2 = 32.5;
+    double s = 1.0 / 3600, c30 = cos(M_PI / 6), s30 = sin(M_PI / 6);
+    a.cd11 = -s * c30; a.cd12 = -s * s30; a.cd21 = -s * s30; a.cd22 = s * c30;   /* rotation by 30° */
+    d.cd11 = -s; d.cd22 = s;
+    snprintf(a.proj, sizeof a.proj, "TAN");
+    snprintf(d.proj, sizeof d.proj, "TAN");
+    float ang[64 * 64];
+    VecParams p = {.unit = VU_DEG, .step = 8, .length = 6, .len_min = NAN};
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < 64 * 64; i++) ang[i] = pass ? 45.0f : 0.0f;
+        p.rot = pass ? 90 : 0;
+        float *seg = NULL;
+        char err[200];
+        long n = vectors_geometry(&a, ang, NULL, &d, NULL, 0, &p, &seg, err, sizeof err);
+        double worst = 0, want = pass ? 135.0 : 0.0;    /* PA of the drawn vector */
+        for (long i = 0; i < n; i++) {
+            const float *q = seg + 4 * i;
+            double pa = atan2(-(q[2] - q[0]), q[3] - q[1]) * 180 / M_PI;    /* east = −x */
+            double e = fabs(remainder(pa - want, 180.0));
+            double len = hypot(q[2] - q[0], q[3] - q[1]);
+            worst = fmax(worst, fmax(e, fabs(len - 6) * 10));
+        }
+        CHECK(n == 64 && worst < 0.01, "vectors across grids (pass %d): %ld vectors, off by %.3g", pass, n, worst);
+        free(seg);
+    }
+    CHECK(fabs(nice_round(0.0437) - 0.05) < 1e-12 && fabs(nice_round(23) - 25) < 1e-9 && nice_round(180) == 200,
+          "nice_round");
+}
+
 static void test_rgb_keywords(const char *dir) {
     char *p1 = g_build_filename(dir, "rgb_new.fits", NULL), *p2 = g_build_filename(dir, "rgb_old.fits", NULL), err[256];
     write_image(p1, "TAN", true, false);
@@ -167,15 +387,113 @@ static void test_parsing(void) {
     CHECK(parse_ds9_color("cyan", &r, &g, &b) && r == 0.0 && g == 1.0 && b == 1.0, "colour name");
 }
 
+static void write_text(const char *path, const char *txt) { g_file_set_contents(path, txt, -1, NULL); }
+
+static void test_catalogs(const char *dir) {
+    char err[400];
+    /* CSV with units in brackets, a quoted name with a comma, and sexagesimal positions */
+    char *p = g_build_filename(dir, "c.csv", NULL);
+    write_text(p, "Name,RA [h:m:s],Dec [d:m:s],S [mJy]\n\"A, north\",10:00:28.6,+02:13:17,5.5\nB,09 59 00.0,-01 30 00,1\n");
+    Catalog *c = catalog_read(p, err, sizeof err);
+    CHECK(c && c->nrow == 2 && c->ncol == 4, "CSV read: %s", c ? "" : err);
+    if (c) {
+        CHECK(fabs(c->ra[0] - 150.119166666667) < 1e-9 && fabs(c->dec[0] - 2.221388888889) < 1e-9, "CSV sexagesimal position");
+        CHECK(fabs(c->ra[1] - 149.75) < 1e-9 && fabs(c->dec[1] + 1.5) < 1e-9, "CSV negative Dec");
+        CHECK(!strcmp(catalog_cell(c, 0, 0), "A, north") && c->col_label == 0, "CSV quoted field and name column");
+        CHECK(!strcmp(c->col_unit[3], "mJy"), "CSV unit in brackets");
+        catalog_free(c);
+    }
+    g_free(p);
+    /* VizieR-style VOTable: computed _RAJ2000/_DEJ2000 preferred over sexagesimal RAJ2000 */
+    p = g_build_filename(dir, "v.xml", NULL);
+    write_text(p, "<?xml version=\"1.0\"?>\n<VOTABLE version=\"1.4\"><RESOURCE><TABLE>"
+                  "<FIELD name=\"_RAJ2000\" ucd=\"pos.eq.ra\" datatype=\"double\" unit=\"deg\"/>"
+                  "<FIELD name=\"_DEJ2000\" ucd=\"pos.eq.dec\" datatype=\"double\" unit=\"deg\"/>"
+                  "<FIELD name=\"NVSS\" ucd=\"meta.id;meta.main\" datatype=\"char\" arraysize=\"*\"/>"
+                  "<FIELD name=\"RAJ2000\" ucd=\"pos.eq.ra;meta.main\" datatype=\"char\" arraysize=\"*\" unit=\"&quot;h:m:s&quot;\"/>"
+                  "<DATA><TABLEDATA><TR><TD>150.0921250</TD><TD>+2.0055000</TD><TD>100022+020019</TD><TD>10 00 22.11</TD></TR>"
+                  "</TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>\n");
+    c = catalog_read(p, err, sizeof err);
+    CHECK(c && c->nrow == 1 && !strcmp(c->col_name[c->col_ra], "_RAJ2000") && c->col_label == 2 &&
+          fabs(c->ra[0] - 150.092125) < 1e-12 && fabs(c->dec[0] - 2.0055) < 1e-12, "VOTable read: %s", c ? "" : err);
+    catalog_free(c);
+    g_free(p);
+    /* FITS binary table */
+    p = g_build_filename(dir, "t.fits", NULL);
+    remove(p);
+    int st = 0;
+    fitsfile *fp;
+    char *ttype[] = {"ID", "RA", "DEC"}, *tform[] = {"8A", "1D", "1D"}, *tunit[] = {"", "deg", "deg"};
+    fits_create_file(&fp, p, &st);
+    fits_create_tbl(fp, BINARY_TBL, 2, 3, ttype, tform, tunit, "SRC", &st);
+    char *ids[] = {"s1", "s2"};
+    double ra[] = {10.123456789012, 359.5}, de[] = {-45.5, 89.9};
+    fits_write_col(fp, TSTRING, 1, 1, 1, 2, ids, &st);
+    fits_write_col(fp, TDOUBLE, 2, 1, 1, 2, ra, &st);
+    fits_write_col(fp, TDOUBLE, 3, 1, 1, 2, de, &st);
+    fits_close_file(fp, &st);
+    c = catalog_read(p, err, sizeof err);
+    CHECK(c && c->nrow == 2 && fabs(c->ra[0] - 10.123456789012) < 1e-12 && fabs(c->dec[1] - 89.9) < 1e-12 &&
+          !strcmp(catalog_cell(c, 1, 0), "s2"), "FITS table read: %s", c ? "" : err);
+    catalog_free(c);
+    g_free(p);
+    /* no position columns: a clear error */
+    p = g_build_filename(dir, "n.csv", NULL);
+    write_text(p, "a,b\nx,y\n");
+    c = catalog_read(p, err, sizeof err);
+    CHECK(!c && strstr(err, "position"), "table without positions rejected");
+    g_free(p);
+}
+
+/* BINARY2 VOTable from astropy: variable-length unicodeChar, short with a null, float NaN */
+static void test_votable_binary(const char *dir) {
+    static const char vot[] = "<?xml version=\"1.0\" encoding=\"utf-8\"?><VOTABLE version=\"1.4\" xmlns=\"http://www.ivoa.net/xml/VOTable/v1.3\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"http://www.ivoa.net/xml/VOTable/v1.3 http://www.ivoa.net/xml/VOTable/VOTable-1.4.xsd\"><RESOURCE type=\"results\"><TABLE><FIELD ID=\"Name\" arraysize=\"*\" datatype=\"unicodeChar\" name=\"Name\"/><FIELD ID=\"RAJ2000\" datatype=\"double\" name=\"RAJ2000\" unit=\"deg\"/><FIELD ID=\"DEJ2000\" datatype=\"double\" name=\"DEJ2000\" unit=\"deg\"/><FIELD ID=\"N\" datatype=\"short\" name=\"N\"><VALUES null=\"-32768\"/></FIELD><FIELD ID=\"S\" datatype=\"float\" name=\"S\"/><DATA><BINARY2><STREAM encoding=\"base64\">AAAAAAIAQQAxQGLEAAAAAABAAgAAAAAAAAAHP8AAAAAAAAAHAEIAZQBlACAAdAB3AG9AYtAAAAAAAL/4AAAAAAAA//1/wAAAEAAAAAEAQ0BiuAAAAAAAQAAAAAAAAAAAAEBQAAA=     </STREAM></BINARY2></DATA></TABLE></RESOURCE></VOTABLE>";
+    char *path = g_build_filename(dir, "b2.xml", NULL), err[300];
+    g_file_set_contents(path, vot, -1, NULL);
+    Catalog *c = catalog_read(path, err, sizeof err);
+    CHECK(c && c->nrow == 3 && c->ncol == 5, "BINARY2 VOTable: %s", c ? "wrong size" : err);
+    if (c) {
+        const char *n1 = catalog_cell(c, 1, 0), *k0 = catalog_cell(c, 0, 3), *k2 = catalog_cell(c, 2, 3);
+        const char *s1 = catalog_cell(c, 1, 4), *s2 = catalog_cell(c, 2, 4);
+        CHECK(n1 && !strcmp(n1, "Bee two"), "unicodeChar cell '%s'", n1 ? n1 : "");
+        CHECK(fabs(c->ra[1] - 150.5) < 1e-12 && fabs(c->dec[1] + 1.5) < 1e-12, "positions %g %g", c->ra[1], c->dec[1]);
+        CHECK(k0 && !strcmp(k0, "7") && !k2, "short with null: '%s' '%s'", k0 ? k0 : "", k2 ? k2 : "(null)");
+        CHECK(!s1 && s2 && !strcmp(s2, "3.25"), "float NaN and 3.25");
+        catalog_free(c);
+    }
+    g_free(path);
+}
+
+static void test_region_text(void) {
+    char line[] = "circle(1,2,3) # color=red text={my background source} background";
+    char nm[64] = "";
+    CHECK(ds9_take_text(line, nm, sizeof nm) && !strcmp(nm, "my background source"), "text={…} read");
+    CHECK(strstr(line, "my background") == NULL && strstr(line, " background"), "text blanked, role kept");
+    DS9Region r;
+    memset(&r, 0, sizeof r);
+    r.type = REG_ANNULUS;
+    char b[80], s[80];
+    region_label(NULL, &r, b, sizeof b);
+    CHECK(strstr(b, "annulus") != NULL, "label of an unnamed region: %s", b);
+    region_file_stem("#3 circle", s, sizeof s);
+    CHECK(!strcmp(s, "3_circle"), "file stem: %s", s);
+}
+
 int main(void) {
     char *dir = g_dir_make_tmp("brewer-test-XXXXXX", NULL);
     test_coords();
     test_wcs(dir);
+    test_wcs_frames(dir);
+    test_units_beams(dir);
+    test_vectors();
     test_rgb_keywords(dir);
     test_healpix();
     test_stats();
     test_line_sample();
     test_parsing();
+    test_catalogs(dir);
+    test_region_text();
+    test_votable_binary(dir);
     char *cmd = g_strdup_printf("rm -rf '%s'", dir);
     if (system(cmd)) {}
     g_free(cmd);

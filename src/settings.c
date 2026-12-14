@@ -12,6 +12,7 @@ static char *settings_path(void) {
 
 void settings_load(AppState *app) {
     app->zoom_sens = app->contrast_sens = 1.0;
+    app->auto_name = true;
     GKeyFile *kf = g_key_file_new();
     char *p = settings_path();
     if (g_key_file_load_from_file(kf, p, G_KEY_FILE_NONE, NULL)) {
@@ -22,17 +23,25 @@ void settings_load(AppState *app) {
         v = g_key_file_get_double(kf, "mouse", "contrast_sensitivity", &e);
         if (!e && v >= 0.1 && v <= 5) app->contrast_sens = v;
         g_clear_error(&e);
+        bool an = g_key_file_get_boolean(kf, "regions", "auto_name", &e);
+        if (!e) app->auto_name = an;
+        g_clear_error(&e);
+        int vs = g_key_file_get_integer(kf, "catalogs", "vizier_server", &e);
+        if (!e && vs >= 0 && vs < 3) app->viz_server = vs;
+        g_clear_error(&e);
     }
     g_free(p);
     g_key_file_unref(kf);
 }
 
-static void settings_save(AppState *app) {
+void settings_save(AppState *app) {
     GKeyFile *kf = g_key_file_new();
     char *p = settings_path();
     g_key_file_load_from_file(kf, p, G_KEY_FILE_KEEP_COMMENTS, NULL);   /* keep other keys */
     g_key_file_set_double(kf, "mouse", "zoom_sensitivity", app->zoom_sens);
     g_key_file_set_double(kf, "mouse", "contrast_sensitivity", app->contrast_sens);
+    g_key_file_set_boolean(kf, "regions", "auto_name", app->auto_name);
+    g_key_file_set_integer(kf, "catalogs", "vizier_server", app->viz_server);
     g_key_file_save_to_file(kf, p, NULL);
     g_free(p);
     g_key_file_unref(kf);
@@ -43,6 +52,12 @@ static void on_sens_changed(GtkRange *r, gpointer user_data) {
     double v = pow(2.0, gtk_range_get_value(r));      /* slider is log2 of the multiplier */
     if (GTK_WIDGET(r) == app->zoom_sens_scale) app->zoom_sens = v;
     else app->contrast_sens = v;
+    settings_save(app);
+}
+
+void on_auto_name_toggled(GtkCheckButton *c, gpointer user_data) {
+    AppState *app = user_data;
+    app->auto_name = gtk_check_button_get_active(c);
     settings_save(app);
 }
 

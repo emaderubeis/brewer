@@ -8,6 +8,7 @@ static void on_app_open(GApplication *gapp, GFile **files, int n_files, const ch
     for (int i = 0; i < n_files; i++) {
         char *path = g_file_get_path(files[i]);
         if (!path) continue;
+        if (g_str_has_suffix(path, ".brewer")) { session_open(app, path); g_free(path); return; }
         Frame *f = (i == 0 && !frame_loaded(app->cur)) ? app->cur : frame_new(app);
         if (f) {
             set_current_frame(app, f);
@@ -64,10 +65,13 @@ int main(int argc, char **argv) {
         if (!f->in_use) continue;
         cache_clear(f);
         g_free(f->pending);
-        free(f->img.header_text);
+        image_free(&f->img);
         if (f->view_surface) cairo_surface_destroy(f->view_surface);
         free(f->col_idx);
         clear_regions(f);
+        regions_history_clear(f);
+        vectors_free(f);
+        catalogs_clear(f);
         free(f->regions);
         contour_cache_free(&f->cc);
     }

@@ -113,23 +113,49 @@ typedef struct {
     long slice;
     float *data;   /* NULL = free slot */
     SliceStats st;
+    int stokes;    /* Frame.stokes the plane was read for */
 } CacheEntry;
+
+/* Sky frames of image coordinates */
+enum { SKY_ICRS = 0, SKY_FK5, SKY_FK4, SKY_FK4NOE, SKY_GAL, SKY_ECL, SKY_SGAL };
 
 typedef struct {
     long width, height;
     long nslices;
     int naxis;
     int cube_axis;          /* 0-based FITS axis stepped by the channel control; -1 if none */
+    char extname[72];       /* EXTNAME of the image HDU */
+    int stokes_axis;        /* 0-based STOKES axis, -1 if none; chosen apart when it is not the cube axis */
+    int nstokes;
+    int stokes_code[16];    /* 1 I, 2 Q, 3 U, 4 V, -1 RR … -8 YX */
     int image_hdu;
     int bitpix;
     char filepath[PATH_MAX];
     char *header_text;
     char bunit[64];
-    double bmaj_arcsec, bmin_arcsec, bpa_deg;
+    double bmaj_arcsec, bmin_arcsec, bpa_deg;   /* beam of the shown plane (see beam_select) */
+    int beam_src;                               /* BEAM_* of that beam */
+    double hdr_bmaj, hdr_bmin, hdr_bpa;         /* header BMAJ/BMIN/BPA or AIPS HISTORY (arcsec, deg) */
+    int hdr_beam_src;
+    float *beam_tab;                            /* CASA BEAMS table: (bmaj″, bmin″, bpa°) per [chan][pol] */
+    long beam_nchan;
+    int beam_npol;
     bool has_wcs, is_sin_proj, is_galactic;
     double crval1, crval2; /* deg */
     double crpix1, crpix2; /* 1-based FITS pixel */
-    double cd11, cd12, cd21, cd22; /* deg/pixel */
+    double cd11, cd12, cd21, cd22; /* deg/pixel (for WCSLIB images: the local values at the image centre) */
+    /* Sky frame of the celestial axes. Positions are converted to ICRS, except for Galactic
+     * images, which keep l, b (see pix_to_world). */
+    int sky_frame;                 /* SKY_ICRS, SKY_FK5, SKY_FK4, SKY_FK4NOE, SKY_GAL, SKY_ECL, SKY_SGAL */
+    double equinox;                /* Julian year (FK5, ecliptic) or Besselian year (FK4) */
+    double prec[3][3];             /* frame → ICRS rotation (FK5, FK4 without E-terms, ecliptic, supergalactic) */
+    double eterms[3];              /* E-terms of aberration of the FK4 equinox */
+    double obs_mjd;                /* MJD-OBS / DATE-OBS (NAN if absent): the epoch for FK4 */
+    bool prec_on;
+    char proj[8];                  /* projection code: "TAN", "SIN", "ZEA", … */
+    struct WcsShared *wl;          /* WCSLIB transformation; NULL = built-in TAN/SIN */
+    double wl_x0, wl_y0, wl_d;     /* pixel p of this grid = WCSLIB pixel wl_x0 + wl_d·p (0-based) */
+    char wcs_note[200];            /* why the WCS is missing, or what is approximate */
     bool has_spec;
     char spec_ctype[FLEN_VALUE];
     char spec_cunit[FLEN_VALUE];
@@ -147,6 +173,7 @@ struct HipsWin;
 struct RgbWin;
 struct ProfWin;
 struct RegDlg;
+struct CatWin;
 struct LineWin;
 
 typedef struct {
@@ -158,6 +185,7 @@ typedef struct {
     guint64 seq;
     long slice;
     int hdu, naxis, cube_axis;
+    int stokes_axis, stokes;
     long width, height;
     char path[PATH_MAX];
 } SliceRequest;
@@ -168,6 +196,7 @@ typedef struct {
     int gen;
     bool primary;
     long slice;
+    int stokes;
     float *data;           /* NULL: skipped or failed */
     SliceStats st;
     char err[160];
@@ -197,7 +226,7 @@ typedef struct {
 
 /* Publication export options */
 enum { XO_PDF = 0, XO_PNG = 1 };
-enum { XC_CBAR = 0, XC_BEAM, XC_REGIONS, XC_LABELS, XC_CONTOURS, XC_GRID, XC_CHANNEL, N_XCHECKS };
+enum { XC_CBAR = 0, XC_BEAM, XC_REGIONS, XC_LABELS, XC_CONTOURS, XC_GRID, XC_CHANNEL, XC_VECTORS, N_XCHECKS };
 typedef struct {
     int format, font_family;
     double width_cm, dpi, font_pt;
@@ -219,6 +248,28 @@ typedef struct {
     GPtrArray *lines[MAX_CONTOUR_LEVELS];  /* joined polylines, built on demand for dashed styles */
 } ContourCache;
 
+/* A source catalog shown on a frame: the table as strings, plus positions */
+enum { CS_MARK_CIRCLE = 0, CS_MARK_SQUARE, CS_MARK_DIAMOND, CS_MARK_CROSS, CS_MARK_PLUS, N_CAT_SHAPES };
+typedef struct Catalog {
+    char name[128];              /* shown in the catalog list */
+    char path[PATH_MAX];         /* file read (for VizieR: the downloaded VOTable) */
+    char origin[320];            /* "file", or the VizieR query */
+    int ncol;
+    char **col_name, **col_unit, **col_ucd;
+    long nrow;
+    char **cell;                 /* nrow × ncol strings (NULL = empty), stored in pool */
+    GStringChunk *pool;
+    double *ra, *dec;            /* ICRS degrees; NaN when the row has no position */
+    double *px, *py;             /* 0-based pixel position on the frame image; NaN off the image */
+    char pos_key[PATH_MAX + 64]; /* image the pixel positions belong to */
+    int col_ra, col_dec, col_label;
+    bool galactic;               /* positions read from l, b columns */
+    double r, g, b, size;        /* marker colour, size in screen pixels */
+    int shape;
+    bool visible;
+    long sel;                    /* selected row, -1 = none */
+} Catalog;
+
 typedef struct {
     AppState *app;
     int slot;
@@ -238,7 +289,7 @@ typedef struct {
     const float *data;          /* currently displayed plane (owned by cache) */
     const SliceStats *stats;
     gint atomic_gen;            /* shared with worker */
-    gint atomic_want;
+    gint atomic_want, atomic_stokes;
 
     /* Display: range, colormap, stretch (shared between frames when matched) */
     int cmap, stretch;
@@ -278,6 +329,18 @@ typedef struct {
     LineStyle cont_style;       /* colour, width, dash of the contours */
     bool cont_neg_dash;         /* negative levels drawn with a different dash */
     ContourCache cc;
+    /* Catalogs shown on this frame */
+    struct Catalog **cats;
+    int ncats;
+    /* Session restore: view applied when the first plane arrives */
+    bool restore_view, r_range, r_override;
+    double man_bmaj, man_bmin, man_bpa;    /* beam set by hand (arcsec, deg); 0 = none */
+    GPtrArray *undo, *redo;                /* region snapshots (undo.c) */
+    struct VecOverlay *vec;                /* vector overlay (vectors.c), NULL if none */
+    int undo_last_kind;
+    gint64 undo_last_time;
+    int stokes;                            /* plane along the Stokes axis (0-based) */
+    double r_zoom, r_panx, r_pany, r_vmin, r_vmax;
 } Frame;
 
 struct AppState {
@@ -301,6 +364,11 @@ struct AppState {
     GtkAdjustment *slice_adj;
     GtkWidget *slice_total_label;
     GtkWidget *spec_label;
+    GtkWidget *stokes_box, *stokes_dd;
+    GtkWidget *undo_btn, *redo_btn;
+    GtkWidget *vec_check, *vec_file_label, *vec_len_label, *vec_clear_btn, *vec_len_open_btn, *vec_len_clear_btn;
+    GtkWidget *vec_opts, *vec_unit_dd, *vec_rot_spin, *vec_step_spin, *vec_size_spin, *vec_ref_entry;
+    GtkWidget *vec_min_entry, *vec_sigma_entry, *vec_color_btn, *vec_width_spin, *vec_status_label;   /* Stokes choice of cubes with a spectral and a Stokes axis */
     GtkWidget *play_btn;
     guint play_source;
 
@@ -361,6 +429,7 @@ struct AppState {
     struct RgbWin *rgb_win;        /* RGB composition window */
     struct ProfWin *prof;          /* radial profile window */
     struct RegDlg *regdlg;         /* region centre/size dialog */
+    struct CatWin *catwin;         /* catalog window */
     struct LineWin *lprof;         /* profile along a line region */
     int move_end;                  /* dragging a line end (0/1) or the whole region (-1) */
     bool lp_mark;                  /* hovered position of the line profile, shown on the image */
@@ -383,6 +452,11 @@ struct AppState {
     bool is_scaling;
     double scale_start_x, scale_start_y, scale_orig_min, scale_orig_max;
     double zoom_sens, contrast_sens;       /* mouse sensitivity multipliers (1 = default) */
+    bool auto_name;                        /* give new regions a name (Circle_1, …) */
+    bool show_grid;                        /* coordinate grid on the image */
+    int viz_server;                        /* VizieR mirror asked first (catalog window) */
+    GtkWidget *grid_check;
+    GtkWidget *auto_name_check;
     double pinch_zoom0;                    /* zoom at the start of a trackpad pinch */
     GtkWidget *zoom_sens_scale, *contrast_sens_scale;
     bool is_moving, move_dirty;
@@ -399,7 +473,7 @@ struct AppState {
 /* colormap.c */
 typedef struct { const char *name; const uint32_t *stops; int n; } Colormap;
 #define N_COLORMAPS kNumColormaps
-enum { STRETCH_LINEAR = 0, STRETCH_SQRT, STRETCH_ASINH, STRETCH_LOG, STRETCH_SQUARED };
+enum { STRETCH_LINEAR = 0, STRETCH_SQRT, STRETCH_ASINH, STRETCH_LOG, STRETCH_SQUARED, N_STRETCHES };
 
 /* rgb.c */
 #define RGB_RAMP 1024
@@ -464,7 +538,11 @@ struct SpecJob {
     DS9Region *bkg;
     int nbkg;
     bool bg_sub;
-    double ppb, to_mjy, cal_frac, ysc;
+    double to_mjy, cal_frac, ysc;
+    int stokes;                  /* Stokes plane (index) of the spectrum */
+    double *ppb_chan, *npb_chan; /* per channel: pixel sum → flux divisor (NAN: no flux), beam area px */
+    int flux_per;
+    char flux_unit[32], flux_why[160];
     char yunit[64];
     long nchan;
     SpecPoint *pts;
@@ -596,6 +674,7 @@ typedef struct RegDlg {
 #include "colormap.h"
 #include "render.h"
 #include "rgb.h"
+#include "beam.h"
 #include "regions.h"
 #include "regfile.h"
 #include "coords.h"
@@ -616,6 +695,12 @@ typedef struct RegDlg {
 #include "win_profile.h"
 #include "win_lineprof.h"
 #include "dlg_region.h"
+#include "dlg_beam.h"
+#include "undo.h"
+#include "vectors.h"
+#include "catalog.h"
+#include "win_catalog.h"
+#include "session.h"
 
 /* ---- small inline helpers used by several modules ---- */
 

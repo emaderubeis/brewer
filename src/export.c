@@ -45,6 +45,12 @@ static double choose_step(double span, int kind) {
             if (arcs[i] / 3600.0 >= target) return arcs[i] / 3600.0;
         return 90.0;
     }
+    if (kind == TK_DEG && target > 10.0) {           /* wide fields in degrees: 15°, 30°, 45°, … */
+        static const double deg[] = {15, 30, 45, 60, 90};
+        for (size_t i = 0; i < G_N_ELEMENTS(deg); i++)
+            if (deg[i] >= target) return deg[i];
+        return 90.0;
+    }
     return nice_125(target);
 }
 
@@ -106,6 +112,12 @@ static void tick_values(const FITSImage *im, int kind, int which, double ref,
             double v = coord_value(im, kind, which, ref, px, py);
             if (isfinite(v)) { mn = fmin(mn, v); mx = fmax(mx, v); }
         }
+    /* the interior too: all-sky projections leave the edges outside the sky, a pole can be inside */
+    for (int j = 1; j < 40; j++)
+        for (int i = 1; i < 40; i++) {
+            double v = coord_value(im, kind, which, ref, cx0 + (cx1 - cx0) * i / 40.0, cy0 + (cy1 - cy0) * j / 40.0);
+            if (isfinite(v)) { mn = fmin(mn, v); mx = fmax(mx, v); }
+        }
     tv->n = 0;
     if (!(mx > mn)) return;
     double step = choose_step(mx - mn, kind);
@@ -114,7 +126,7 @@ static void tick_values(const FITSImage *im, int kind, int which, double ref,
     double base = lon ? ref : 0.0;
     for (double k = ceil((base + mn) / step - 1e-9); k * step <= base + mx + 1e-12 && tv->n < MAX_TICKS; k += 1.0) {
         double a = k * step;
-        tv->abs[tv->n] = a;
+        tv->abs[tv->n] = lon ? fmod(fmod(a, 360.0) + 360.0, 360.0) : a;   /* longitudes in 0 … 360 */
         tv->rel[tv->n] = lon ? wrap180(a - ref) : a;
         tv->n++;
     }
@@ -145,6 +157,127 @@ static void edge_crossings(const FITSImage *im, int kind, int which, double ref,
         prev = v;
         prev_p = p;
     }
+}
+
+/* -------------------------------------------------------------------------
+ * On-screen coordinate grid (same tick logic as the exported figures)
+ * ------------------------------------------------------------------------- */
+void draw_screen_grid(cairo_t *cr, Frame *f, int W, int H) {
+    const FITSImage *im = &f->img;
+    double ax, ay, bx, by;
+    screen_to_image(f, 0, 0, &ax, &ay);
+    screen_to_image(f, W, H, &bx, &by);
+    double cx0 = fmax(-0.5, fmin(ax, bx)), cx1 = fmin(im->width - 0.5, fmax(ax, bx));
+    double cy0 = fmax(-0.5, fmin(ay, by)), cy1 = fmin(im->height - 0.5, fmax(ay, by));
+    if (!(cx1 - cx0 > 1e-6 && cy1 - cy0 > 1e-6)) return;
+
+    int kx = TK_PIX, ky = TK_PIX;
+    double ref = 0.0, lon, lat;
+    if (im->has_wcs && pix_to_world(im, 0.5 * (cx0 + cx1), 0.5 * (cy0 + cy1), &lon, &lat)) {
+        ref = lon;
+        kx = im->is_galactic ? TK_DEG : TK_RA;
+        ky = im->is_galactic ? TK_DEG : TK_DEC;
+    }
+    TickVals tvx, tvy;
+    tick_values(im, kx, 0, ref, cx0, cx1, cy0, cy1, &tvx);
+    tick_values(im, ky, 1, ref, cx0, cx1, cy0, cy1, &tvy);
+
+    /* coordinate fields on a coarse grid, then iso-lines at the tick values */
+    double sw = fabs(bx - ax) > 0 ? W * (cx1 - cx0) / fabs(bx - ax) : W;     /* visible part, screen px */
+    double shh = fabs(by - ay) > 0 ? H * (cy1 - cy0) / fabs(by - ay) : H;
+    long GN = (long)fmax(8, fmin(160, sw / 6)), GM = (long)fmax(8, fmin(160, shh / 6));
+    float *gf[2] = {malloc((size_t)GN * GM * sizeof(float)), malloc((size_t)GN * GM * sizeof(float))};
+    if (!gf[0] || !gf[1]) { free(gf[0]); free(gf[1]); return; }
+    for (long j = 0; j < GM; j++)
+        for (long i = 0; i < GN; i++) {
+            double px = cx0 + (cx1 - cx0) * i / (GN - 1), py = cy0 + (cy1 - cy0) * j / (GM - 1);
+            gf[0][j * GN + i] = (float)coord_value(im, kx, 0, ref, px, py);
+            gf[1][j * GN + i] = (float)coord_value(im, ky, 1, ref, px, py);
+        }
+    uint32_t c0 = f->lut[LUT_SIZE / 4];
+    double lum = 0.299 * ((c0 >> 16) & 0xFF) + 0.587 * ((c0 >> 8) & 0xFF) + 0.114 * (c0 & 0xFF);
+    double gc = lum < 140 ? 1.0 : 0.0;
+    double sxg = (cx1 - cx0) / (GN - 1), syg = (cy1 - cy0) / (GM - 1);
+    SegBuf sb = {0};
+    cairo_save(cr);
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, gc, gc, gc, 0.45);
+    for (int pass = 0; pass < 2; pass++) {
+        const TickVals *tv = pass ? &tvy : &tvx;
+        for (int t = 0; t < tv->n; t++) {
+            march_level(gf[pass], GN, 0, 0, GN, GM, 1, tv->rel[t], &sb, NULL, NULL);
+            cairo_new_path(cr);
+            for (size_t i = 0; i < sb.n; i++) {
+                const float *q = sb.xy + i * 4;
+                double s0x, s0y, s1x, s1y;
+                image_to_screen(f, cx0 + q[0] * sxg, cy0 + q[1] * syg, &s0x, &s0y);
+                image_to_screen(f, cx0 + q[2] * sxg, cy0 + q[3] * syg, &s1x, &s1y);
+                cairo_move_to(cr, s0x, s0y);
+                cairo_line_to(cr, s1x, s1y);
+            }
+            cairo_stroke(cr);
+        }
+    }
+    free(sb.xy);
+    free(gf[0]);
+    free(gf[1]);
+
+    /* labels just inside the bottom and left edges of the visible image */
+    double sx, syA, syB, sxA, sxB, dummy;
+    image_to_screen(f, cx0, cy0, &dummy, &syA);
+    image_to_screen(f, cx0, cy1, &dummy, &syB);
+    double ybot = syA > syB ? cy0 : cy1, sybot = fmax(syA, syB);
+    image_to_screen(f, cx0, cy0, &sxA, &dummy);
+    image_to_screen(f, cx1, cy0, &sxB, &dummy);
+    double xleft = sxA < sxB ? cx0 : cx1, sxleft = fmin(sxA, sxB);
+    static TickSet tb, tl;
+    edge_crossings(im, kx, 0, ref, &tvx, cx0, ybot, cx1, ybot, true, &tb);
+    edge_crossings(im, ky, 1, ref, &tvy, xleft, cy0, xleft, cy1, false, &tl);
+    double ybottom_edge = sybot, ymid_s = NAN;
+    if (tb.n == 0) {          /* the edges are off the sky (all-sky maps): label along the middle lines */
+        ybot = 0.5 * (cy0 + cy1);
+        image_to_screen(f, cx0, ybot, &dummy, &ymid_s);
+        sybot = ymid_s + 10;
+        edge_crossings(im, kx, 0, ref, &tvx, cx0, ybot, cx1, ybot, true, &tb);
+    }
+    if (tl.n == 0) {
+        xleft = 0.5 * (cx0 + cx1);
+        image_to_screen(f, xleft, cy0, &sxleft, &dummy);
+        edge_crossings(im, ky, 1, ref, &tvy, xleft, cy0, xleft, cy1, false, &tl);
+    }
+    PangoLayout *L = make_layout(cr, "Sans 9");
+    double last = -1e9;
+    for (int pass = 0; pass < 2; pass++) {
+        const TickSet *ts = pass ? &tl : &tb;
+        last = -1e9;
+        for (int i = 0; i < ts->n; i++) {
+            int w, h;
+            pango_layout_set_markup(L, ts->lbl[i], -1);
+            pango_layout_get_pixel_size(L, &w, &h);
+            double x, y;
+            if (!pass) {
+                image_to_screen(f, ts->pos[i], ybot, &sx, &dummy);
+                x = sx - w / 2.0; y = sybot - h - 4;
+                if (x < last + 6 || x < 2 || x + w > W - 2) continue;
+                last = x + w;
+            } else {
+                image_to_screen(f, xleft, ts->pos[i], &dummy, &sx);
+                x = sxleft + 4; y = sx - h / 2.0;
+                if (y + h > ybottom_edge - h - 6 || y < 2) continue;   /* keep clear of the bottom labels */
+                if (isfinite(ymid_s) && fabs(y + h / 2.0 - ymid_s) < h) continue;   /* … or the middle ones */
+                if (fabs(y - last) < h + 2) continue;
+                last = y;
+            }
+            cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
+            cairo_rectangle(cr, x - 3, y - 1, w + 6, h + 2);
+            cairo_fill(cr);
+            cairo_set_source_rgb(cr, 1, 1, 1);
+            cairo_move_to(cr, x, y);
+            pango_cairo_show_layout(cr, L);
+        }
+    }
+    g_object_unref(L);
+    cairo_restore(cr);
 }
 
 PangoLayout *x_layout(cairo_t *cr, const ExportOpts *o, double size_pt) {
@@ -214,7 +347,7 @@ static void cbar_unit(const FITSImage *im, double vmin, double vmax, double *sca
     char lower[64];
     str_lower(im->bunit, lower, sizeof(lower));
     char *p = strstr(lower, "jy");
-    if (!p) {
+    if (!p || !unit_in_mjy(im)) {        /* K, ADU, MJy/sr: as written */
         *scale = 1.0;
         char *esc = g_markup_escape_text(im->bunit, -1);
         snprintf(markup, n, "%s", esc);
@@ -613,6 +746,45 @@ static bool export_figure(Frame *f, const ExportOpts *o, const char *path, char 
         for (int i = 0; i < MAX_CONTOUR_LEVELS; i++) segs[i].n = 0;
     }
 
+    /* vectors (with a scale bar when a length map sets the lengths) */
+    size_t nvec = 0;
+    const float *vs = o->checks[XC_VECTORS] && f->vec && f->vec->on ? vectors_segments(f, &nvec) : NULL;
+    if (vs && nvec) {
+        const VecOverlay *v = f->vec;
+        cairo_set_source_rgb(cr, v->style.r, v->style.g, v->style.b);
+        cairo_set_line_width(cr, 0.5 * (v->style.width > 0 ? v->style.width : 1.5));
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_new_path(cr);
+        for (size_t i = 0; i < nvec; i++) {
+            const float *q = vs + 4 * i;
+            if ((q[0] < ix0 - 1 && q[2] < ix0 - 1) || (q[0] > ix1 + 1 && q[2] > ix1 + 1) ||
+                (q[1] < iy0 - 1 && q[3] < iy0 - 1) || (q[1] > iy1 + 1 && q[3] > iy1 + 1)) continue;
+            cairo_move_to(cr, xf.ox + q[0] * xf.s, xf.oy - q[1] * xf.s);
+            cairo_line_to(cr, xf.ox + q[2] * xf.s, xf.oy - q[3] * xf.s);
+        }
+        cairo_stroke(cr);
+        double lp;
+        char lab[64];
+        if (vectors_legend(f, &lp, lab, sizeof lab)) {
+            double Lb = lp * xf.s;
+            pango_layout_set_text(LS, lab, -1);
+            int tw, th;
+            pango_layout_get_size(LS, &tw, &th);
+            double tww = tw / (double)PANGO_SCALE, thh = th / (double)PANGO_SCALE, m = 0.4 * fs;
+            double bw = fmax(Lb, tww) + 2 * m, bh = thh + 3 * m, bx = px0 + pw - bw - m, by = py0 + ph - bh - m;
+            cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
+            cairo_rectangle(cr, bx, by, bw, bh);
+            cairo_fill(cr);
+            cairo_set_source_rgb(cr, v->style.r, v->style.g, v->style.b);
+            cairo_move_to(cr, bx + (bw - Lb) / 2, by + m);
+            cairo_line_to(cr, bx + (bw + Lb) / 2, by + m);
+            cairo_stroke(cr);
+            cairo_set_source_rgb(cr, 1, 1, 1);
+            cairo_move_to(cr, bx + (bw - tww) / 2, by + 2 * m);
+            pango_cairo_show_layout(cr, LS);
+        }
+    }
+
     /* regions */
     if (o->checks[XC_REGIONS]) {
         for (int i = 0; i < f->num_regions; i++) {
@@ -822,6 +994,7 @@ static bool export_figure(Frame *f, const ExportOpts *o, const char *path, char 
 /* ---- export dialog ---- */
 static const char *kExportCheckNames[N_XCHECKS] = {
     "Colour bar", "Restoring beam", "Regions", "Region labels", "Contours", "Coordinate grid", "Channel / frequency label",
+    "Vectors",
 };
 
 static void xo_defaults(AppState *app) {
@@ -929,6 +1102,7 @@ void on_export_fig_clicked(GtkButton *btn, gpointer u) {
     if (!app->xo_init) xo_defaults(app);
     ExportOpts *o = &app->xo;
     o->checks[XC_CONTOURS] = app->cur->cont_on;
+    o->checks[XC_VECTORS] = app->cur->vec && app->cur->vec->on;
 
     GtkWidget *win = gtk_window_new();
     add_close_keys(win);

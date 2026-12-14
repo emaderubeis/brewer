@@ -35,9 +35,11 @@ gpointer slice_worker_main(gpointer user_data) {
         res->gen = req->gen;
         res->primary = req->primary;
         res->slice = req->slice;
+        res->stokes = req->stokes;
 
         bool stale = req->primary ? (req->slice != want)
                                   : (labs(req->slice - want) > 2L * req->keep_radius + 1);
+        if (req->stokes != g_atomic_int_get(&f->atomic_stokes)) stale = true;
         if (!stale) {
             int status = 0;
             float *buf = NULL;
@@ -64,6 +66,7 @@ gpointer slice_worker_main(gpointer user_data) {
                     long fpixel[MAX_NAXIS];
                     for (int i = 0; i < MAX_NAXIS; i++) fpixel[i] = 1;
                     if (req->cube_axis >= 0) fpixel[req->cube_axis] = req->slice + 1;
+                    if (req->stokes_axis >= 0 && req->stokes_axis != req->cube_axis) fpixel[req->stokes_axis] = req->stokes + 1;
                     float nulval = NAN;
                     int anynul = 0;
                     if (fits_read_pix(fptr[s], TFLOAT, fpixel, (LONGLONG)npix, &nulval, buf, &anynul, &status)) {
@@ -99,7 +102,7 @@ gpointer slice_worker_main(gpointer user_data) {
 /* ---- per-frame plane cache (main thread only) ---- */
 CacheEntry *cache_find(Frame *f, long slice) {
     for (int i = 0; i < f->cache_cap; i++)
-        if (f->cache[i].data && f->cache[i].slice == slice) return &f->cache[i];
+        if (f->cache[i].data && f->cache[i].slice == slice && f->cache[i].stokes == f->stokes) return &f->cache[i];
     return NULL;
 }
 
@@ -109,10 +112,13 @@ static void cache_insert(Frame *f, long slice, float *data, const SliceStats *st
     for (int i = 0; i < f->cache_cap && !slot; i++)
         if (!f->cache[i].data) slot = &f->cache[i];
     if (!slot) {
-        /* Evict the plane farthest from the requested one (never the shown/wanted one) */
+        /* Evict a plane of another Stokes parameter, else the plane farthest from the requested
+         * one (never the shown or the wanted one) */
         long best_d = -1;
         for (int i = 0; i < f->cache_cap; i++) {
             CacheEntry *e = &f->cache[i];
+            if (e->data == f->data) continue;
+            if (e->stokes != f->stokes) { best_d = LONG_MAX; slot = e; break; }
             if (e->slice == f->shown_slice || e->slice == f->want_slice) continue;
             long d = labs(e->slice - f->want_slice);
             if (d > best_d) { best_d = d; slot = e; }
@@ -126,6 +132,7 @@ static void cache_insert(Frame *f, long slice, float *data, const SliceStats *st
     slot->slice = slice;
     slot->data = data;
     slot->st = *st;
+    slot->stokes = f->stokes;
 }
 
 void cache_clear(Frame *f) {
@@ -147,6 +154,8 @@ void push_request(Frame *f, long slice, bool primary) {
     r->hdu = f->img.image_hdu;
     r->naxis = f->img.naxis;
     r->cube_axis = f->img.cube_axis;
+    r->stokes_axis = f->img.stokes_axis;
+    r->stokes = f->stokes;
     r->width = f->img.width;
     r->height = f->img.height;
     snprintf(r->path, sizeof(r->path), "%s", f->img.filepath);
@@ -241,17 +250,20 @@ static void show_slice(Frame *f, long slice) {
     if (!e) return;
     bool first = (f->data == NULL);
     rgb_switch(f, slice);
+    beam_select(f, slice);
     f->data = e->data;
     f->stats = &e->st;
     f->shown_slice = slice;
     apply_interval(f);
     update_cube_labels(f);
     recalc_fluxes(f);
+    if (f == app->cur && f->img.beam_tab) update_beam_info(app);
 
     if (first && app->lock_wcs) {
         Frame *ref = first_other_loaded(app, f);
         if (ref) sync_frame_from(f, ref);
     }
+    if (first && f->restore_view) session_apply_view(f);
     gtk_widget_queue_draw(f->area);
     if (f == app->cur) gtk_widget_queue_draw(app->colorbar);
     /* frames drawing contours of this one must refresh */
@@ -275,8 +287,8 @@ static gboolean on_slice_result(gpointer data) {
     SliceResult *res = data;
     AppState *app = res->app;
     Frame *f = &app->frames[res->slot];
-    if (!f->in_use || res->gen != f->file_gen || !f->pending) {
-        free(res->data);
+    if (!f->in_use || res->gen != f->file_gen || !f->pending || res->stokes != f->stokes) {
+        free(res->data);                 /* another file, or another Stokes parameter */
         g_free(res);
         return G_SOURCE_REMOVE;
     }
@@ -295,6 +307,28 @@ static gboolean on_slice_result(gpointer data) {
     gtk_widget_queue_draw(f->area);
     g_free(res);
     return G_SOURCE_REMOVE;
+}
+
+/* Show Stokes plane s (index along the Stokes axis) of the current channel */
+void frame_set_stokes(Frame *f, int s) {
+    if (!f->pending || f->img.stokes_axis < 0 || f->img.stokes_axis == f->img.cube_axis) return;
+    s = CLAMP(s, 0, f->img.nstokes - 1);
+    if (s == f->stokes) return;
+    f->stokes = s;
+    g_atomic_int_set(&f->atomic_stokes, s);
+    memset(f->pending, 0, (size_t)f->img.nslices);   /* requests in flight are for the other parameter */
+    long w = f->want_slice >= 0 ? f->want_slice : 0;
+    f->want_slice = -1;
+    request_slice(f, w);                             /* the shown plane stays until the new one arrives */
+}
+
+const char *stokes_name(int code, char *buf, size_t n) {
+    static const char *pos[] = {"I", "Q", "U", "V"};
+    static const char *neg[] = {"RR", "LL", "RL", "LR", "XX", "YY", "XY", "YX"};
+    if (code >= 1 && code <= 4) snprintf(buf, n, "%s", pos[code - 1]);
+    else if (code <= -1 && code >= -8) snprintf(buf, n, "%s", neg[-code - 1]);
+    else snprintf(buf, n, "Stokes %d", code);
+    return buf;
 }
 
 void request_slice(Frame *f, long slice) {

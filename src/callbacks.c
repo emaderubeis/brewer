@@ -34,12 +34,12 @@ void set_visual_contrast_range(Frame *f, double lo, double hi) {
     if (f == f->app->cur) gtk_widget_queue_draw(f->app->colorbar);
 }
 
-void open_fits_into(Frame *f, const char *path) {
+void open_fits_into_hdu(Frame *f, const char *path, int hdu) {
     AppState *app = f->app;
     FITSImage img;
     char err[256] = {0};
-    if (!read_fits_header(path, &img, err, sizeof(err))) {
-        free(img.header_text);
+    if (!read_fits_header_hdu(path, hdu, &img, err, sizeof(err))) {
+        image_free(&img);
         show_alert(GTK_WINDOW(app->window), "Failed to open FITS file", err);
         return;
     }
@@ -306,6 +306,12 @@ void on_save_reg_clicked(GtkButton *btn, gpointer user_data) {
     g_object_unref(dlg);
 }
 
+/* a CSV number, empty when not finite */
+static void csv_num(FILE *fp, const char *fmt, double v) {
+    if (isfinite(v)) fprintf(fp, fmt, v);
+    fputc(',', fp);
+}
+
 static void write_csv(Frame *f, const char *path) {
     FILE *fp = fopen(path, "w");
     if (!fp) return;
@@ -313,8 +319,12 @@ static void write_csv(Frame *f, const char *path) {
     char unit[64];
     stat_unit(&f->img, &sc, unit, sizeof(unit));
     double ppb = get_pixels_per_beam(f);
+    FluxUnits fu;
+    flux_units(f, &fu);
     fprintf(fp, "# file=%s channel=%ld calibration_uncertainty_percent=%.4g stats_unit=%s\n",
             f->img.filepath, f->shown_slice + 1, f->app->cal_frac * 100.0, unit);
+    if (fu.ok && strcmp(fu.flux_unit, "mJy")) fprintf(fp, "# flux_unit=%s\n", fu.flux_unit);
+    if (!fu.ok) fprintf(fp, "# %s\n", fu.why);
     fprintf(fp, "# pixel statistics: pixel centres inside the region, NaN excluded, std/var with ddof=1\n");
     fprintf(fp, "Region,Role,Channel,Centre_lon_deg,Centre_lat_deg,Centre_1,Centre_2,Size,Area_arcsec2,Area_beams,"
                 "Npix,Flux_Density_mJy,Stat_Error_mJy,Cal_Error_mJy,Total_Error_mJy,Peak_mJy_per_beam,Beams,"
@@ -327,13 +337,19 @@ static void write_csv(Frame *f, const char *path) {
         fmt_region_size(&f->img, r, size, sizeof(size));
         double apix = region_area_pix(r);
         double ps = f->img.has_wcs ? pixel_scale_arcsec(&f->img) : NAN;
-        fprintf(fp, "%s,%s,%ld,%.7f,%.7f,%s,%s,\"%s\",%.5g,%.4g,%ld,", r->name,
-                r->role == ROLE_BACKGROUND ? "Background" : "Source", f->shown_slice + 1, lon, lat, a, b, size,
-                apix * ps * ps, apix / ppb, r->npix);
-        if (r->valid)
-            fprintf(fp, "%.5f,%.5f,%.5f,%.5f,%.5f,%.3f,", r->flux_mjy, r->flux_err_stat_mjy, r->flux_err_cal_mjy,
-                    r->flux_err_mjy, r->peak_mjy_bm, r->n_beams);
-        else
+        fprintf(fp, "%s,%s,%ld,%.7f,%.7f,%s,%s,\"%s\",", r->name,
+                r->role == ROLE_BACKGROUND ? "Background" : "Source", f->shown_slice + 1, lon, lat, a, b, size);
+        csv_num(fp, "%.5g", apix * ps * ps);
+        csv_num(fp, "%.4g", apix / ppb);
+        fprintf(fp, "%ld,", r->npix);
+        if (r->valid) {
+            csv_num(fp, "%.5f", r->flux_mjy);
+            csv_num(fp, "%.5f", r->flux_err_stat_mjy);
+            csv_num(fp, "%.5f", r->flux_err_cal_mjy);
+            csv_num(fp, "%.5f", r->flux_err_mjy);
+            csv_num(fp, "%.5f", r->peak_mjy_bm);
+            csv_num(fp, "%.3f", r->n_beams);
+        } else
             fprintf(fp, ",,,,,,");
         fprintf(fp, "%.6g,%.6g,%.6g,%.6g,%.6g,%.6g\n", r->st_mean * sc, r->st_median * sc, r->st_std * sc,
                 r->st_var * sc * sc, r->st_min * sc, r->st_max * sc);
@@ -369,6 +385,7 @@ void on_toggle_role_clicked(GtkButton *btn, gpointer user_data) {
     Frame *f = app->cur;
     int idx = f->selected_region;
     if (idx < 0 || idx >= f->num_regions) return;
+    regions_checkpoint(f);
     f->regions[idx].role = (f->regions[idx].role == ROLE_SOURCE) ? ROLE_BACKGROUND : ROLE_SOURCE;
     recalc_fluxes(f);
     gtk_widget_queue_draw(f->area);
@@ -534,6 +551,13 @@ void on_slice_adj_changed(GtkAdjustment *adj, gpointer user_data) {
     request_slice(f, s);
 }
 
+void on_stokes_changed(GObject *dd, GParamSpec *ps, gpointer user_data) {
+    (void)ps;
+    AppState *app = user_data;
+    if (app->ui_syncing || !frame_loaded(app->cur)) return;
+    frame_set_stokes(app->cur, (int)gtk_drop_down_get_selected(GTK_DROP_DOWN(dd)));
+}
+
 static gboolean on_play_tick(gpointer user_data) {
     AppState *app = user_data;
     Frame *f = app->cur;
@@ -578,3 +602,9 @@ void on_cal_changed(GtkSpinButton *spin, gpointer user_data) {
     recalc_all_frames(app);
 }
 
+
+void on_grid_toggled(GtkCheckButton *c, gpointer user_data) {
+    AppState *app = user_data;
+    app->show_grid = gtk_check_button_get_active(c);
+    redraw_frames(app);
+}

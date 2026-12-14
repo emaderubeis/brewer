@@ -210,7 +210,7 @@ void on_draw_canvas(GtkDrawingArea *area, cairo_t *cr, int width, int height, gp
 
     PangoLayout *lay = make_layout(cr, "Sans 11");
     char label[320];
-    char *bname = f->img.width > 0 ? g_path_get_basename(f->img.filepath) : NULL;
+    char *bname = f->img.width > 0 ? image_display_name(&f->img) : NULL;
     snprintf(label, sizeof(label), "%d · %s", frame_number(app, f), bname ? bname : "empty");
     g_free(bname);
 
@@ -226,7 +226,9 @@ void on_draw_canvas(GtkDrawingArea *area, cairo_t *cr, int width, int height, gp
             cairo_paint(cr);
         }
 
+        if (app->show_grid) draw_screen_grid(cr, f, width, height);
         draw_contours(cr, f, width, height);
+        draw_vectors(cr, f, width, height);
 
         PangoLayout *mono = make_layout(cr, "Monospace Bold 10");
         for (int i = 0; i < f->num_regions; i++)
@@ -282,6 +284,7 @@ void on_draw_canvas(GtkDrawingArea *area, cairo_t *cr, int width, int height, gp
         }
         g_object_unref(mono);
 
+        catalogs_draw(cr, f, width, height);
         draw_beam(cr, f, width, height);
         draw_crosshair(cr, f);
         if (app->lp_mark && f == app->cur) {          /* position hovered in the line profile */
@@ -572,6 +575,7 @@ void on_canvas_pressed(GtkGestureClick *gesture, int n_press, double x, double y
             }
             if (hit >= 0) {
                 select_region(f, hit);
+                regions_checkpoint(f);          /* dropped on release if nothing moved */
                 app->move_end = end;
                 app->is_moving = true;
                 app->move_dirty = false;
@@ -634,10 +638,21 @@ void on_canvas_released(GtkGestureClick *gesture, int n_press, double x, double 
     guint btn = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture));
 
     if (app->is_scaling) { app->is_scaling = false; return; }
-    if (app->is_panning) { app->is_panning = false; return; }
+    if (app->is_panning) {
+        app->is_panning = false;
+        /* a click without dragging on a catalog marker: show the source */
+        if (btn == 1 && app->draw_mode == MODE_NAVIGATE && f->ncats > 0 &&
+            hypot(x - app->pan_start_x, y - app->pan_start_y) < 4.0) {
+            int k;
+            long r;
+            if (catalogs_hit(f, x, y, &k, &r)) catwin_select(app, f, k, r);
+        }
+        return;
+    }
     if (app->is_moving) {
         app->is_moving = false;
         if (app->move_dirty) recalc_fluxes(f);
+        else regions_checkpoint_drop(f);
         return;
     }
     if (!app->is_drawing || app->draw_mode == MODE_POLYGON || btn != 1) return;
@@ -798,6 +813,11 @@ gboolean on_canvas_key(GtkEventControllerKey *ctrl, guint keyval, guint keycode,
         zoom_center(c, c->view_zoom / 1.25); return TRUE;
     case GDK_KEY_c:
         gtk_check_button_set_active(GTK_CHECK_BUTTON(app->cont_check), !c->cont_on); return TRUE;
+    case GDK_KEY_g:
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(app->grid_check), !app->show_grid); return TRUE;
+    case GDK_KEY_v:
+        if (c->vec && c->vec->ang) gtk_check_button_set_active(GTK_CHECK_BUTTON(app->vec_check), !c->vec->on);
+        return TRUE;
     case GDK_KEY_Escape: cancel_drawing(app); return TRUE;
     case GDK_KEY_Delete: case GDK_KEY_BackSpace: delete_selected_region(c); return TRUE;
     default: return FALSE;
@@ -822,6 +842,7 @@ gboolean on_canvas_drop(GtkDropTarget *t, const GValue *value, double x, double 
     if (!G_VALUE_HOLDS(value, G_TYPE_FILE)) return FALSE;
     char *path = g_file_get_path(g_value_get_object(value));
     if (!path) return FALSE;
+    if (g_str_has_suffix(path, ".brewer")) { session_open(f->app, path); g_free(path); return TRUE; }
     set_current_frame(f->app, f);
     open_fits_into(f, path);
     g_free(path);
