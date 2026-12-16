@@ -75,7 +75,7 @@ You can then choose Brewer in the file manager's "Open with" menu for `.fits` fi
 | `make -j8` | build in parallel |
 | `make OPENMP=1` | multithreaded rendering and statistics (macOS: `brew install libomp`; Linux: nothing to install) |
 | `make test` | run the checks in `tests/` |
-| `make app` | macOS only: build `Brewer.app`; with an icon: `make app ICON=logo.png` |
+| `make app` | macOS only: build `Brewer.app`; with an icon: `make app ICON=brewer_icon.png` |
 | `make install` | copy `brewer` to `/usr/local/bin` (`PREFIX=…` to change) |
 | `make clean` | remove the build files |
 
