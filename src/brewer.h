@@ -366,6 +366,8 @@ struct AppState {
     GtkWidget *spec_label;
     GtkWidget *stokes_box, *stokes_dd;
     GtkWidget *undo_btn, *redo_btn;
+    GtkWidget *cont_win, *vec_win, *cont_box, *vec_box;   /* Contours… and Vectors… windows */
+    struct GfitWin *gfit;                                  /* Gaussian fit window, if open */
     GtkWidget *vec_check, *vec_file_label, *vec_len_label, *vec_clear_btn, *vec_len_open_btn, *vec_len_clear_btn;
     GtkWidget *vec_opts, *vec_unit_dd, *vec_rot_spin, *vec_step_spin, *vec_size_spin, *vec_ref_entry;
     GtkWidget *vec_min_entry, *vec_sigma_entry, *vec_color_btn, *vec_width_spin, *vec_status_label;   /* Stokes choice of cubes with a spectral and a Stokes axis */
@@ -422,7 +424,7 @@ struct AppState {
 
     /* Selected-region details, statistics table, spectra */
     GtkWidget *rd_title, *rd_centre, *rd_centre_deg, *rd_size, *rd_area, *rd_npix, *rd_flux;
-    GtkWidget *rd_range, *rd_mean, *rd_median, *rd_std, *rd_var, *spec_btn;
+    GtkWidget *rd_range, *rd_mean, *rd_median, *rd_std, *rd_var;
     GtkWidget *stats_win, *stats_grid, *stats_note;
     GList *spec_jobs;
     struct HipsWin *hips;          /* HiPS cutout window (NULL if closed) */
@@ -435,7 +437,7 @@ struct AppState {
     bool lp_mark;                  /* hovered position of the line profile, shown on the image */
     double lp_mx, lp_my;
     int regdlg_cs, regdlg_fmt, regdlg_unit;   /* last choices in that dialog */
-    GtkWidget *ann_row, *ann_in_spin, *ann_out_spin, *ann_n_spin, *ann_unit, *prof_btn;
+    GtkWidget *ann_row, *ann_in_spin, *ann_out_spin, *ann_n_spin, *ann_unit;
     int ann_new_n;                 /* rings of newly drawn annuli */
     bool force_rgb;                /* next open: treat a 3-plane cube as RGB */
     GtkWidget *rgb_row, *rgb_btn[3], *rgb_show_check, *rgb_name_label;
@@ -659,6 +661,7 @@ typedef struct RegDlg {
     AppState *app;
     GtkWidget *win, *name_e, *role_dd, *sys_dd, *fmt_dd, *c1_l, *c2_l, *c1_e, *c2_e;
     GtkWidget *unit_dd, *s1_l, *s2_l, *s1_e, *s2_e, *ang_l, *ang_e, *n_l, *n_spin, *note, *status, *apply_btn;
+    GtkWidget *act_row, *spec_btn, *prof_btn, *fit_btn;   /* analysis of the region */
     int slot, idx;              /* region being edited */
     char rname[64];
     double sig[8];              /* geometry signature when the fields were filled */
@@ -698,6 +701,8 @@ typedef struct RegDlg {
 #include "dlg_beam.h"
 #include "undo.h"
 #include "vectors.h"
+#include "gfit.h"
+#include "win_gfit.h"
 #include "catalog.h"
 #include "win_catalog.h"
 #include "session.h"

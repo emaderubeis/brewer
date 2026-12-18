@@ -84,6 +84,9 @@ static void entry_with_focus_leave(GtkWidget *e, GCallback activate, GCallback l
     gtk_widget_add_controller(e, fc);
 }
 
+static void on_contours_win_clicked(GtkButton *b, gpointer u);
+static void on_vectors_win_clicked(GtkButton *b, gpointer u);
+
 static GtkWidget *build_toolbar(AppState *app) {
     GtkWidget *bar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     gtk_widget_add_css_class(bar, "toolbar-row");
@@ -127,6 +130,13 @@ static GtkWidget *build_toolbar(AppState *app) {
     gtk_menu_button_set_popover(GTK_MENU_BUTTON(sess), pop);
     gtk_box_append(GTK_BOX(file_grp), sess);
     gtk_box_append(GTK_BOX(actions), file_grp);
+    GtkWidget *ov_grp = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);    /* overlays on the current frame */
+    gtk_widget_add_css_class(ov_grp, "linked");
+    gtk_box_append(GTK_BOX(ov_grp), button("Contours…", "Contours of this frame or of another one  (c: on/off)",
+                                           G_CALLBACK(on_contours_win_clicked), app));
+    gtk_box_append(GTK_BOX(ov_grp), button("Vectors…", "Lines at the angles of a map, e.g. polarization angle  "
+                                           "(v: on/off)", G_CALLBACK(on_vectors_win_clicked), app));
+    gtk_box_append(GTK_BOX(actions), ov_grp);
 
     GtkWidget *spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_hexpand(spacer, TRUE);
@@ -314,6 +324,58 @@ static GtkWidget *page_box(void) {
     return b;
 }
 
+/* Content box of the Contours and Vectors windows (kept alive until the window takes it) */
+static GtkWidget *overlay_box(void) {
+    GtkWidget *b = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_top(b, 12); gtk_widget_set_margin_bottom(b, 12);
+    gtk_widget_set_margin_start(b, 14); gtk_widget_set_margin_end(b, 14);
+    gtk_widget_set_size_request(b, 400, -1);
+    g_object_ref_sink(b);
+    return b;
+}
+
+/* Contours… and Vectors…: one window each, hidden when closed, showing the current frame */
+static GtkWidget *overlay_window(AppState *app, GtkWidget **win, GtkWidget *box, const char *title) {
+    if (!*win) {
+        *win = gtk_window_new();
+        add_close_keys(*win);
+        gtk_window_set_hide_on_close(GTK_WINDOW(*win), TRUE);
+        gtk_window_set_resizable(GTK_WINDOW(*win), FALSE);
+        gtk_window_set_transient_for(GTK_WINDOW(*win), GTK_WINDOW(app->window));
+        gtk_window_set_child(GTK_WINDOW(*win), box);
+        g_object_unref(box);
+    }
+    overlay_titles_sync(app);
+    (void)title;
+    return *win;
+}
+
+void overlay_titles_sync(AppState *app) {
+    char *bn = frame_loaded(app->cur) ? image_display_name(&app->cur->img) : NULL, t[300];
+    int n = app->cur ? frame_number(app, app->cur) : 0;
+    if (app->cont_win) {
+        snprintf(t, sizeof t, bn ? "Contours — frame %d · %s" : "Contours", n, bn);
+        gtk_window_set_title(GTK_WINDOW(app->cont_win), t);
+    }
+    if (app->vec_win) {
+        snprintf(t, sizeof t, bn ? "Vectors — frame %d · %s" : "Vectors", n, bn);
+        gtk_window_set_title(GTK_WINDOW(app->vec_win), t);
+    }
+    g_free(bn);
+}
+
+static void on_contours_win_clicked(GtkButton *b, gpointer u) {
+    (void)b;
+    AppState *app = u;
+    gtk_window_present(GTK_WINDOW(overlay_window(app, &app->cont_win, app->cont_box, "Contours")));
+}
+
+static void on_vectors_win_clicked(GtkButton *b, gpointer u) {
+    (void)b;
+    AppState *app = u;
+    gtk_window_present(GTK_WINDOW(overlay_window(app, &app->vec_win, app->vec_box, "Vectors")));
+}
+
 static GtkWidget *build_display_page(AppState *app) {
     GtkWidget *side = page_box();
 
@@ -415,8 +477,10 @@ static GtkWidget *build_display_page(AppState *app) {
     g_signal_connect(app->invert_check, "toggled", G_CALLBACK(on_invert_toggled), app);
     g_signal_connect_swapped(app->beam_check, "toggled", G_CALLBACK(redraw_frames), app);
 
-    /* ---- Contours ---- */
-    gtk_box_append(GTK_BOX(side), section_title("Contours"));
+    /* ---- Contours (a window of its own: Contours… in the top bar) ---- */
+    GtkWidget *page = side;
+    side = overlay_box();
+    app->cont_box = side;
     GtkWidget *cg = grid_new();
     app->cont_check = gtk_check_button_new_with_label("Show contours  (c)");
     g_signal_connect(app->cont_check, "toggled", G_CALLBACK(on_cont_toggled), app);
@@ -485,8 +549,9 @@ static GtkWidget *build_display_page(AppState *app) {
     gtk_box_append(GTK_BOX(side), app->cont_sigma_label);
     gtk_box_append(GTK_BOX(side), app->cont_file_label);
 
-    /* ---- Vectors ---- */
-    gtk_box_append(GTK_BOX(side), section_title("Vectors"));
+    /* ---- Vectors (a window of its own: Vectors… in the top bar) ---- */
+    side = overlay_box();
+    app->vec_box = side;
     GtkWidget *vg = grid_new();
     app->vec_check = gtk_check_button_new_with_label("Show vectors  (v)");
     gtk_widget_set_tooltip_text(app->vec_check, "Lines at the angles of a map (e.g. polarization angle) over this image");
@@ -539,6 +604,8 @@ static GtkWidget *build_display_page(AppState *app) {
         GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         app->vec_rot_spin = gtk_spin_button_new_with_range(-180, 180, 1);
         gtk_spin_button_set_digits(GTK_SPIN_BUTTON(app->vec_rot_spin), 1);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(app->vec_rot_spin), 0);
+        gtk_editable_set_width_chars(GTK_EDITABLE(app->vec_rot_spin), 6);
         gtk_widget_set_tooltip_text(app->vec_rot_spin, "Added to every angle (degrees, counter-clockwise). 90 shows "
                                     "the magnetic field from E-vector angles (CARTA: rotation offset; casaviewer: "
                                     "Extra rotation).");
@@ -615,6 +682,7 @@ static GtkWidget *build_display_page(AppState *app) {
     gtk_widget_set_sensitive(app->vec_clear_btn, FALSE);
     gtk_widget_set_sensitive(app->vec_len_open_btn, FALSE);
     gtk_widget_set_sensitive(app->vec_len_clear_btn, FALSE);
+    side = page;
 
     /* ---- Mouse ---- */
     gtk_box_append(GTK_BOX(side), section_title("Mouse"));
@@ -843,23 +911,13 @@ static GtkWidget *build_measure_page(AppState *app) {
     gtk_widget_add_css_class(rb, "linked");
     gtk_widget_set_halign(rb, GTK_ALIGN_END);
     gtk_widget_set_margin_top(rb, 4);
-    gtk_box_append(GTK_BOX(rb), button("Edit…", "Exact centre and size of the selected region (ICRS, FK5, FK4, Galactic "
-                                       "or pixels); also opens with a double-click on a region",
-                                       G_CALLBACK(on_region_edit_clicked), app));
+    GtkWidget *rw = button("Region…", "Region window: exact centre and size, spectrum, profile and Gaussian fit "
+                                      "of the selected region; also opens with a double-click on a region",
+                           G_CALLBACK(on_region_edit_clicked), app);
+    gtk_widget_add_css_class(rw, "suggested-action");
     gtk_box_append(GTK_BOX(rb), button("All regions…", "Table with the statistics of every region (copyable)",
                                        G_CALLBACK(on_stats_table_clicked), app));
-    app->spec_btn = button("Spectrum…", "Plot the selected region against the cube's spectral axis "
-                                         "(frequency, velocity, Faraday depth or channel)",
-                           G_CALLBACK(on_spectrum_clicked), app);
-    gtk_widget_add_css_class(app->spec_btn, "suggested-action");
-    gtk_widget_set_sensitive(app->spec_btn, FALSE);
-    gtk_box_append(GTK_BOX(rb), app->spec_btn);
-    app->prof_btn = button("Profile…", "Radial profile of the selected annulus: mean, standard deviation or "
-                                       "median of the finite pixels in each ring",
-                           G_CALLBACK(on_profile_clicked), app);
-    gtk_widget_add_css_class(app->prof_btn, "suggested-action");
-    gtk_widget_set_sensitive(app->prof_btn, FALSE);
-    gtk_box_append(GTK_BOX(rb), app->prof_btn);
+    gtk_box_append(GTK_BOX(rb), rw);
     gtk_box_append(GTK_BOX(side), rb);
     return side;
 }
@@ -876,7 +934,7 @@ static GtkWidget *build_sidebar(AppState *app) {
     GtkWidget *dscroll = gtk_scrolled_window_new();          /* the panel scrolls on small screens */
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(dscroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(dscroll), build_display_page(app));
-    gtk_stack_add_titled(GTK_STACK(stack), dscroll, "display", "Display & contours");
+    gtk_stack_add_titled(GTK_STACK(stack), dscroll, "display", "Display");
     GtkWidget *mscroll = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(mscroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(mscroll), build_measure_page(app));

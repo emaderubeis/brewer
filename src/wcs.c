@@ -615,6 +615,23 @@ bool wcs_pa_direction(const FITSImage *im, double px, double py, double pa_deg, 
     return true;
 }
 
+/* Local Jacobian at pixel (px, py), in arcsec per pixel, in the image's own frame:
+ * J[0] = (∂east/∂x, ∂east/∂y), J[1] = (∂north/∂x, ∂north/∂y). Central differences of ±0.5 px. */
+bool wcs_local_jacobian(const FITSImage *im, double px, double py, double J[2][2]) {
+    if (!im->has_wcs) return false;
+    double l0, b0, l[4], b[4];
+    static const double off[4][2] = {{0.5, 0}, {-0.5, 0}, {0, 0.5}, {0, -0.5}};
+    if (!native_p2s(im, px, py, &l0, &b0)) return false;
+    for (int k = 0; k < 4; k++)
+        if (!native_p2s(im, px + off[k][0], py + off[k][1], &l[k], &b[k])) return false;
+    double cb = cos(b0 * M_PI / 180.0) * 3600.0;
+    J[0][0] = remainder(l[0] - l[1], 360.0) * cb;
+    J[0][1] = remainder(l[2] - l[3], 360.0) * cb;
+    J[1][0] = (b[0] - b[1]) * 3600.0;
+    J[1][1] = (b[2] - b[3]) * 3600.0;
+    return isfinite(J[0][0] + J[0][1] + J[1][0] + J[1][1]);
+}
+
 /* Do two images have the same celestial pixel grid? */
 bool wcs_same_grid(const FITSImage *a, const FITSImage *b) {
     if (a->has_wcs != b->has_wcs) return false;

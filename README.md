@@ -4,8 +4,6 @@ A FITS image viewer for radio astronomy, in the spirit of ds9: images and cubes,
 fluxes and statistics, contours, polarization vectors, spectra and profiles, HiPS surveys, RGB composites and
 publication figures.
 
-This FITS viewer is made using Claude under specific instructions of a wannabe radio astronomer.
-
 ## Build
 
 Brewer needs GTK 4.10 or newer, CFITSIO, WCSLIB, libcurl and pkg-config.
@@ -75,7 +73,7 @@ You can then choose Brewer in the file manager's "Open with" menu for `.fits` fi
 | `make -j8` | build in parallel |
 | `make OPENMP=1` | multithreaded rendering and statistics (macOS: `brew install libomp`; Linux: nothing to install) |
 | `make test` | run the checks in `tests/` |
-| `make app` | macOS only: build `Brewer.app`; with an icon: `make app ICON=brewer_icon.png` |
+| `make app` | macOS only: build `Brewer.app`; with an icon: `make app ICON=logo.png` |
 | `make install` | copy `brewer` to `/usr/local/bin` (`PREFIX=…` to change) |
 | `make clean` | remove the build files |
 
@@ -107,6 +105,7 @@ others, with a short comment per function.
 | Display | `colormap`, `render` (viewport rendering), `rgb` (colour composites), `canvas` (drawing, mouse, keys) |
 | Regions | `regions` (geometry, photometry), `regfile` (DS9 .reg files), `style` (colours, widths, dashes), `undo` |
 | Contours and vectors | `contours` (levels, tracing, .ctr/.lev files), `vectors` (angle maps, e.g. polarization) |
+| Source fitting | `gfit` (elliptical Gaussians, Levenberg–Marquardt, deconvolution, Condon errors), `win_gfit` (window) |
 | Catalogs | `catalog` (CSV/TSV, VOTable and FITS tables, markers), `win_catalog` (window, VizieR) |
 | Sessions | `session` (save and restore the whole view) |
 | Windows | `layout`, `panel`, `callbacks`, `frames`, `export`, `plot`, `win_spectrum`, `win_profile`, `win_lineprof`, `win_hips`, `win_rgb`, `dlg_region`, `dlg_beam`, `dlg_hdu` |

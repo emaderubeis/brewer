@@ -113,6 +113,7 @@ static void regdlg_load(RegDlg *d) {
     if (!r) {
         gtk_window_set_title(GTK_WINDOW(d->win), "Region");
         gtk_label_set_text(GTK_LABEL(d->status), "No region selected: click or double-click a region.");
+        gtk_widget_set_visible(d->act_row, FALSE);
         d->slot = -1;
         d->loading = false;
         return;
@@ -129,6 +130,18 @@ static void regdlg_load(RegDlg *d) {
     gtk_editable_set_text(GTK_EDITABLE(d->name_e), r->name);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(d->role_dd), r->role == ROLE_BACKGROUND ? 1 : 0);
     gtk_widget_set_visible(d->role_dd, r->type != REG_LINE);      /* source/background means nothing for a line */
+    {                                                              /* analysis buttons */
+        bool closed = r->type != REG_LINE && r->type != REG_ANNULUS;
+        bool cube = im->nslices > 1 && !im->is_rgb;
+        gtk_widget_set_visible(d->spec_btn, r->type != REG_LINE && cube);
+        gtk_widget_set_visible(d->prof_btn, r->type == REG_LINE || r->type == REG_ANNULUS);
+        gtk_widget_set_tooltip_text(d->prof_btn, r->type == REG_LINE
+            ? "Pixel values along the line"
+            : "Radial profile: mean, standard deviation or median of the finite pixels in each ring");
+        if (d->fit_btn) gtk_widget_set_visible(d->fit_btn, closed);
+        gtk_widget_set_visible(d->act_row, gtk_widget_get_visible(d->spec_btn) || gtk_widget_get_visible(d->prof_btn) ||
+                                               (d->fit_btn && gtk_widget_get_visible(d->fit_btn)));
+    }
 
     /* systems available */
     int cs = (int)gtk_drop_down_get_selected(GTK_DROP_DOWN(d->sys_dd));
@@ -462,6 +475,24 @@ void open_region_dialog(AppState *app) {
     gtk_widget_add_css_class(d->note, "dim-label");
     gtk_box_append(GTK_BOX(box), d->note);
 
+    /* analysis of the region: shown according to its shape and the image */
+    d->act_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(d->act_row, "linked");
+    d->spec_btn = gtk_button_new_with_label("Spectrum…");
+    gtk_widget_set_tooltip_text(d->spec_btn, "The region against the cube's spectral axis (frequency, velocity, "
+                                "Faraday depth or channel)");
+    g_signal_connect(d->spec_btn, "clicked", G_CALLBACK(on_spectrum_clicked), app);
+    d->prof_btn = gtk_button_new_with_label("Profile…");
+    g_signal_connect(d->prof_btn, "clicked", G_CALLBACK(on_profile_clicked), app);
+    d->fit_btn = gtk_button_new_with_label("Fit Gaussian…");
+    gtk_widget_set_tooltip_text(d->fit_btn, "Fit elliptical Gaussians to the region: position, peak, flux density, "
+                                "size and position angle, deconvolved from the beam");
+    g_signal_connect(d->fit_btn, "clicked", G_CALLBACK(on_gfit_clicked), app);
+    gtk_box_append(GTK_BOX(d->act_row), d->spec_btn);
+    gtk_box_append(GTK_BOX(d->act_row), d->prof_btn);
+    gtk_box_append(GTK_BOX(d->act_row), d->fit_btn);
+    gtk_box_append(GTK_BOX(box), d->act_row);
+
     GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     d->status = gtk_label_new("");
     gtk_label_set_wrap(GTK_LABEL(d->status), TRUE);
@@ -494,10 +525,6 @@ void on_region_edit_clicked(GtkButton *b, gpointer u) { (void)b; open_region_dia
 
 void on_region_row_activated(GtkListBox *lb, GtkListBoxRow *row, gpointer u) {
     (void)lb; (void)row;
-    AppState *app = u;
-    Frame *f = app->cur;
-    if (f && f->selected_region >= 0 && f->selected_region < f->num_regions &&
-        f->regions[f->selected_region].type == REG_LINE) open_line_profile(app);
-    else open_region_dialog(app);
+    open_region_dialog(u);
 }
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-18 — region window, overlay windows, Gaussian fit
+- The region window holds the region's tools: **Spectrum…** (cubes), **Profile…** (annulus or
+  line) and **Fit Gaussian…**. Double-clicking a line now opens it too.
+- **Contours…** and **Vectors…** are windows opened from the top bar; the side tab is now
+  **Display**.
+- Gaussian fitting of 1–3 components (+ background): position, peak, flux, size and PA with
+  Condon (1997) errors, size deconvolved from the beam, ellipses drawn on the image, regions,
+  copy and CSV.
+
 ## 2026-12-14 (2) — vectors
 - Vector overlays from an angle map (e.g. polarization angle): orientation from the angle map's
   own WCS, so it can be on another grid; degrees or radians; angle convention and rotation

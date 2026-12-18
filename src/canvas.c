@@ -229,6 +229,7 @@ void on_draw_canvas(GtkDrawingArea *area, cairo_t *cr, int width, int height, gp
         if (app->show_grid) draw_screen_grid(cr, f, width, height);
         draw_contours(cr, f, width, height);
         draw_vectors(cr, f, width, height);
+        draw_gfit(cr, f, width, height);
 
         PangoLayout *mono = make_layout(cr, "Monospace Bold 10");
         for (int i = 0; i < f->num_regions; i++)
@@ -569,8 +570,7 @@ void on_canvas_pressed(GtkGestureClick *gesture, int n_press, double x, double y
             if (hit >= 0 && n_press >= 2) {           /* double-click: line profile, or exact centre / size */
                 select_region(f, hit);
                 app->is_moving = false;
-                if (f->regions[hit].type == REG_LINE) open_line_profile(app);
-                else open_region_dialog(app);
+                open_region_dialog(app);
                 return;
             }
             if (hit >= 0) {

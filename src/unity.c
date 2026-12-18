@@ -33,6 +33,8 @@
 #include "dlg_hdu.c"
 #include "undo.c"
 #include "vectors.c"
+#include "gfit.c"
+#include "win_gfit.c"
 #include "catalog.c"
 #include "win_catalog.c"
 #include "session.c"

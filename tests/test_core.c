@@ -316,6 +316,116 @@ static void test_vectors(void) {
           "nice_round");
 }
 
+/* Gaussian fitting: exact recovery without noise, errors with noise, two components, sky sizes,
+ * position angles and deconvolution */
+static double gauss_rand(guint32 *s) {
+    double u1 = 0, u2;
+    while (u1 <= 1e-12) { *s = *s * 1664525u + 1013904223u; u1 = *s / 4294967296.0; }
+    *s = *s * 1664525u + 1013904223u; u2 = *s / 4294967296.0;
+    return sqrt(-2 * log(u1)) * cos(2 * M_PI * u2);
+}
+
+static long gauss_image(double *x, double *y, double *v, int N, const GFitResult *truth, double noise, guint32 seed) {
+    long n = 0;
+    for (int j = 0; j < N; j++)
+        for (int i = 0; i < N; i++) {
+            x[n] = i; y[n] = j;
+            v[n] = gfit_model(truth, i, j) + (noise > 0 ? noise * gauss_rand(&seed) : 0);
+            n++;
+        }
+    return n;
+}
+
+static void test_gfit(void) {
+    enum { N = 48 };
+    static double x[N * N], y[N * N], v[N * N];
+    GFitResult t = {.ncomp = 1, .bg = 0.2}, r;
+    t.c[0] = (GComp){5.0, 23.3, 21.7, 4.0, 2.5, 0.6};
+    long n = gauss_image(x, y, v, N, &t, 0, 1);
+    bool ok = gfit_fit(x, y, v, n, 1, true, 0, &r);
+    const GComp *c = &r.c[0];
+    CHECK(ok && fabs(c->amp - 5) < 1e-6 && fabs(c->x0 - 23.3) < 1e-6 && fabs(c->y0 - 21.7) < 1e-6 &&
+          fabs(c->sx - 4) < 1e-6 && fabs(c->sy - 2.5) < 1e-6 && fabs(c->theta - 0.6) < 1e-6 && fabs(r.bg - 0.2) < 1e-6,
+          "Gaussian fit without noise: amp %g x %g y %g sx %g sy %g th %g bg %g (%s)", c->amp, c->x0, c->y0, c->sx,
+          c->sy, c->theta, r.bg, r.msg);
+
+    /* with noise: within 4 formal σ */
+    n = gauss_image(x, y, v, N, &t, 0.05, 7);
+    ok = gfit_fit(x, y, v, n, 1, true, 0, &r);
+    double w = 0;
+    w = fmax(w, fabs(r.c[0].amp - 5) / r.e[0].amp);
+    w = fmax(w, fabs(r.c[0].x0 - 23.3) / r.e[0].x0);
+    w = fmax(w, fabs(r.c[0].sx - 4) / r.e[0].sx);
+    w = fmax(w, fabs(r.c[0].theta - 0.6) / r.e[0].theta);
+    CHECK(ok && w < 4 && fabs(r.rms_resid - 0.05) < 0.005, "Gaussian fit with noise: worst %.2fσ, residual rms %g", w,
+          r.rms_resid);
+
+    /* two blended components */
+    GFitResult t2 = {.ncomp = 2};
+    t2.c[0] = (GComp){4.0, 18, 24, 3, 3, 0};
+    t2.c[1] = (GComp){2.0, 29, 22, 3.5, 2, 1.0};
+    n = gauss_image(x, y, v, N, &t2, 0.01, 3);
+    ok = gfit_fit(x, y, v, n, 2, false, 0, &r);
+    int a = r.c[0].amp > r.c[1].amp ? 0 : 1, b = 1 - a;
+    CHECK(ok && fabs(r.c[a].x0 - 18) < 0.05 && fabs(r.c[b].x0 - 29) < 0.05 && fabs(r.c[a].amp - 4) < 0.05 &&
+          fabs(r.c[b].amp - 2) < 0.05 && fabs(r.c[b].sy - 2) < 0.05, "two components: x %g %g amp %g %g",
+          r.c[a].x0, r.c[b].x0, r.c[a].amp, r.c[b].amp);
+
+    /* sky: 2″ pixels, north up; a source of 12″ × 6″ FWHM at PA 30°, convolved with a 10″ × 8″
+     * beam at PA 100°: the fit must give the convolved size, deconvolution the source */
+    FITSImage im;
+    memset(&im, 0, sizeof im);
+    im.width = im.height = N;
+    im.has_wcs = true;
+    im.crval1 = 150; im.crval2 = 20; im.crpix1 = im.crpix2 = 24.5;
+    im.cd11 = -2.0 / 3600; im.cd22 = 2.0 / 3600;
+    snprintf(im.proj, sizeof im.proj, "TAN");
+    const double F = 2.3548200450309493;
+    double se1 = pow(12 / F, 2), se2 = pow(6 / F, 2), sp = 30 * M_PI / 180;      /* source covariance (e, n) */
+    double sb1 = pow(10 / F, 2), sb2 = pow(8 / F, 2), bp = 100 * M_PI / 180;
+    double E = se1 * sin(sp) * sin(sp) + se2 * cos(sp) * cos(sp) + sb1 * sin(bp) * sin(bp) + sb2 * cos(bp) * cos(bp);
+    double Nn = se1 * cos(sp) * cos(sp) + se2 * sin(sp) * sin(sp) + sb1 * cos(bp) * cos(bp) + sb2 * sin(bp) * sin(bp);
+    double EN = (se1 - se2) * sin(sp) * cos(sp) + (sb1 - sb2) * sin(bp) * cos(bp);
+    /* to pixel covariance (east = −x, 2″ px): Pxx = E/4, Pyy = N/4, Pxy = −EN/4 */
+    double Pxx = E / 4, Pyy = Nn / 4, Pxy = -EN / 4, tr = Pxx + Pyy, di = sqrt((Pxx - Pyy) * (Pxx - Pyy) / 4 + Pxy * Pxy);
+    GFitResult s1 = {.ncomp = 1};
+    s1.c[0] = (GComp){1.0, 23.5, 23.5, sqrt(tr / 2 + di), sqrt(tr / 2 - di), 0.5 * atan2(2 * Pxy, Pxx - Pyy)};
+    n = gauss_image(x, y, v, N, &s1, 0, 1);
+    ok = gfit_fit(x, y, v, n, 1, false, 0, &r);
+    GSky g;
+    gfit_sky(&r, 0, &im, 0.01, 10, 8, 100, 1.0, 1.0, &g);
+    CHECK(ok && g.sky && g.deconv_ok && fabs(g.d_maj - 12) < 0.01 && fabs(g.d_min - 6) < 0.01 && fabs(g.d_pa - 30) < 0.05,
+          "deconvolved %.3f × %.3f PA %.2f (want 12 × 6, 30°)", g.d_maj, g.d_min, g.d_pa);
+    double conv_maj = F * sqrt((E + Nn) / 2 + sqrt((E - Nn) * (E - Nn) / 4 + EN * EN));
+    CHECK(fabs(g.fwhm_maj - conv_maj) < 0.01, "fitted FWHM %.3f (want %.3f)", g.fwhm_maj, conv_maj);
+    /* a point source: the fit equals the beam */
+    double bx = sb1 * sin(bp) * sin(bp) + sb2 * cos(bp) * cos(bp), by = sb1 * cos(bp) * cos(bp) + sb2 * sin(bp) * sin(bp);
+    double bxy = -(sb1 - sb2) * sin(bp) * cos(bp) / 4;
+    tr = (bx + by) / 4; di = sqrt((bx / 4 - by / 4) * (bx / 4 - by / 4) / 4 + bxy * bxy);
+    s1.c[0] = (GComp){1.0, 23.5, 23.5, sqrt(tr / 2 + di), sqrt(tr / 2 - di), 0.5 * atan2(2 * bxy, bx / 4 - by / 4)};
+    n = gauss_image(x, y, v, N, &s1, 0, 1);
+    gfit_fit(x, y, v, n, 1, false, 0, &r);
+    gfit_sky(&r, 0, &im, 0.01, 10, 8, 100, 1.0, 1.0, &g);
+    CHECK(fabs(g.fwhm_maj - 10) < 0.01 && fabs(g.fwhm_min - 8) < 0.01 && fabs(g.pa - 100) < 0.05 && g.d_maj < 0.05,
+          "beam-sized source: %.3f × %.3f PA %.2f, deconvolved %.3f", g.fwhm_maj, g.fwhm_min, g.pa, g.d_maj);
+    /* integrated flux of a Jy/beam image: peak × (θM θm)/(bmaj bmin) */
+    double ppb = M_PI * 10 * 8 / (4 * M_LN2) / 4;
+    gfit_sky(&r, 0, &im, 0.01, 10, 8, 100, ppb, 1000, &g);
+    CHECK(fabs(g.flux - 1000) < 0.5, "point-source flux %.3f mJy (want 1000)", g.flux);
+    /* an image built from sky geometry alone (not from the fitter's model): 14″ × 9″ at PA 40° */
+    for (int j = 0, k = 0; j < N; j++)
+        for (int i = 0; i < N; i++, k++) {
+            double e = -(i - 23.0) * 2, nn = (j - 24.0) * 2, pa = 40 * M_PI / 180;
+            double u = e * sin(pa) + nn * cos(pa), q = e * cos(pa) - nn * sin(pa);
+            x[k] = i; y[k] = j;
+            v[k] = exp(-0.5 * (pow(u / (14 / F), 2) + pow(q / (9 / F), 2)));
+        }
+    gfit_fit(x, y, v, (long)N * N, 1, false, 0, &r);
+    gfit_sky(&r, 0, &im, 0.01, 0, 0, 0, 1, 1, &g);
+    CHECK(fabs(g.pa - 40) < 0.01 && fabs(g.fwhm_maj - 14) < 0.01 && fabs(g.fwhm_min - 9) < 0.01,
+          "sky geometry: %.3f × %.3f PA %.3f (want 14 × 9, 40°)", g.fwhm_maj, g.fwhm_min, g.pa);
+}
+
 static void test_rgb_keywords(const char *dir) {
     char *p1 = g_build_filename(dir, "rgb_new.fits", NULL), *p2 = g_build_filename(dir, "rgb_old.fits", NULL), err[256];
     write_image(p1, "TAN", true, false);
@@ -486,6 +596,7 @@ int main(void) {
     test_wcs_frames(dir);
     test_units_beams(dir);
     test_vectors();
+    test_gfit();
     test_rgb_keywords(dir);
     test_healpix();
     test_stats();

@@ -35,6 +35,9 @@ void wcs_derive(const FITSImage *src, FITSImage *o, double x0, double y0, int d)
 /* Pixel-space unit vector of position angle pa_deg (north through east, image's own frame) */
 bool wcs_pa_direction(const FITSImage *im, double px, double py, double pa_deg, double *dx, double *dy);
 
+/* Local Jacobian (arcsec per pixel): J[0] = east, J[1] = north, columns d/dx, d/dy */
+bool wcs_local_jacobian(const FITSImage *im, double px, double py, double J[2][2]);
+
 /* Do two images have the same celestial pixel grid? */
 bool wcs_same_grid(const FITSImage *a, const FITSImage *b);
 

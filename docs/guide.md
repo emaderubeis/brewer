@@ -37,21 +37,25 @@ The **Mouse** settings (Display tab) change the zoom and contrast sensitivity; t
   for Galactic images); the region dialog also gives FK5, FK4 and Galactic.
 - HiPS cutouts and RGB composites keep the projection and frame of their image.
 
-## Display and contours
+## Display
 
 - **Colormap, Stretch, Limits:** the default limits are the image minimum and maximum. Choose a
   percentile, or type a range for Custom limits. Colormaps include Viridis, Inferno, Magma, Plasma,
   Turbo, batlowK and dkbluered.
 - **Coordinate grid:** RA/Dec lines with labels (Galactic or pixel coordinates when the image has
   those). It uses the same tick spacing as exported figures.
-- **Contours:** levels are in units of σ, the clipped rms of the image (or a value you type).
+## Contours
+
+**Contours…** (top bar) opens the contour window; **c** turns them on and off.
+
+- Levels are in units of σ, the clipped rms of the image (or a value you type).
   They can come from another frame. **Load levels… / Save…** read and write DS9 `.ctr` files or
   plain `.lev` lists.
 - **Line** sets the colour, width and dash of the contours. Negative levels can be dashed.
 
 ## Vectors (polarization)
 
-**Vectors ▸ Angles: Open…** (Display tab) draws a line at each angle of a FITS map, e.g. a
+**Vectors…** (top bar) ▸ **Angles: Open…** draws a line at each angle of a FITS map, e.g. a
 polarization angle map, over the current image.
 
 - **Angles** follow the convention of CARTA and casaviewer: position angles in degrees, 0° at
@@ -85,10 +89,14 @@ Circle_1, Box_2, … Untick it to draw unnamed regions; you can also clear a nam
 Unnamed regions appear as "#3 circle" in lists and tables. Names are saved in region files as DS9
 `text={…}`. Regions read from a file without a name stay unnamed, as in DS9.
 
-**Double-click a region** to set its exact centre and size. The coordinates can be ICRS,
-FK5 J2000, FK4 B1950, Galactic or image pixels, typed in sexagesimal or degrees. The size can be in
-arcsec, arcmin, degrees or pixels. Double-clicking a **line** opens its profile instead; use
-**Edit…** for its geometry.
+**Double-click a region** (or **Region…** in the Regions panel) to open its window: the exact
+centre and size, and the tools for that region. The coordinates can be ICRS, FK5 J2000, FK4 B1950,
+Galactic or image pixels, typed in sexagesimal or degrees. The size can be in arcsec, arcmin,
+degrees or pixels. The buttons depend on the region:
+
+- **Spectrum…** for a region on a cube;
+- **Profile…** for an annulus (rings) or a line (cut);
+- **Fit Gaussian…** for circles, ellipses, boxes and polygons.
 
 - **Src ⇄ Bkg** makes a region a background region. Its pixels then give the noise of the
   source regions, and their mean is subtracted from the sources when **Subtract
@@ -123,6 +131,8 @@ arcsec, arcmin, degrees or pixels. Double-clicking a **line** opens its profile 
 
 ### Spectra and profiles
 
+From the region window:
+
 - **Spectrum…** (cubes) plots the mean, median, peak or flux of a region for every channel, with
   ±1σ errors.
 - **Profile…** (annulus) plots the mean, standard deviation or median in each ring.
@@ -136,6 +146,24 @@ arcsec, arcmin, degrees or pixels. Double-clicking a **line** opens its profile 
   - A width above 1 px combines the values across the line (mean, median or maximum).
   - Hovering over the plot marks the position on the image.
 - Every plot can be saved as PDF, PNG (300 dpi) or CSV.
+
+### Gaussian fit
+
+**Fit Gaussian…** (region window) fits 1, 2 or 3 elliptical Gaussians, plus an optional flat
+background, to the pixels of the region on the shown channel. Press **Fit** again after moving the
+region or changing channel.
+
+- **Results:** position, peak, integrated flux, FWHM × FWHM and position angle (east of north),
+  and the size deconvolved from the beam. A source that is not larger than the beam within 2σ is
+  given as a point source with an upper limit. The fitted ellipses (FWHM) are drawn on the image
+  while the window is open.
+- **Errors:** with a beam, those of Condon (1997) for noise correlated over the beam, from the
+  noise σ (background regions if any, otherwise the clipped rms). Without a beam, the formal
+  errors of the fit.
+- **Add as regions** turns the fitted ellipses into regions (one undo step). **Copy** and
+  **CSV…** export the results.
+- Start values come from the brightest pixels; for blended sources draw the region around all of
+  them and choose 2 or 3 components.
 
 ## Catalogs
 

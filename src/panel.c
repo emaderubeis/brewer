@@ -295,7 +295,6 @@ void update_region_details(AppState *app) {
                    ? &f->regions[f->selected_region] : NULL;
     GtkWidget *vals[] = {app->rd_centre, app->rd_centre_deg, app->rd_size, app->rd_area, app->rd_npix,
                          app->rd_flux, app->rd_range, app->rd_mean, app->rd_median, app->rd_std, app->rd_var};
-    gtk_widget_set_sensitive(app->spec_btn, r && r->type != REG_LINE && f->img.nslices > 1 && !f->img.is_rgb);
     region_style_ui_sync(app);
     annulus_ui_sync(app);
     prof_refresh(app);
@@ -354,7 +353,7 @@ void update_region_details(AppState *app) {
         fmt_mjy(r->flux_err_cal_mjy, d, sizeof(d));
         snprintf(buf, sizeof(buf), "%s ± %s %s   (stat %s, cal %s)", a, b, fu.flux_unit, c, d);
     } else if (r->type == REG_LINE) {
-        snprintf(buf, sizeof(buf), "— (a line has no area; double-click it, or Profile…, for the values along it)");
+        snprintf(buf, sizeof(buf), "— (a line has no area; double-click it, then Profile…, for the values along it)");
     } else {
         snprintf(buf, sizeof(buf), "outside the image");
     }
@@ -531,7 +530,6 @@ static void annulus_ui_sync(AppState *app) {
     DS9Region *r = (f && f->selected_region >= 0 && f->selected_region < f->num_regions) ? &f->regions[f->selected_region] : NULL;
     bool ann = r && r->type == REG_ANNULUS;
     gtk_widget_set_visible(app->ann_row, ann);
-    gtk_widget_set_sensitive(app->prof_btn, r && (ann || r->type == REG_LINE) && f->data);
     if (!ann) return;
     double sc = f->img.has_wcs ? pixel_scale_arcsec(&f->img) : 1.0;
     bool was = app->ui_syncing;

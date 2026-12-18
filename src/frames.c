@@ -249,6 +249,7 @@ void frame_ui_sync(AppState *app) {
     region_style_ui_sync(app);
     undo_ui_sync(app);
     vectors_ui_sync(app);
+    overlay_titles_sync(app);
     rgb_ui_sync(app);
 
     for (GtkWidget *b = gtk_widget_get_first_child(app->frame_btn_box); b; b = gtk_widget_get_next_sibling(b))
